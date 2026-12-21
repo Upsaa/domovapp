@@ -1,0 +1,56 @@
+/* Domovapp — визуален стил „Аква 2027“ */
+:root {
+	--primary: #0e6e73; /* дълбоко аква: бутони, касата */
+	--aqua: #85ced1; /* Aqua Splash: платено, светнали прозорци */
+	--aqua-line: #4fafb3;
+	--aqua-tint: #e3f4f4;
+	--accent: #e36a2e; /* само точки и значки */
+	--due: #b3261e; /* дължи */
+	--due-tint: #fdecea;
+	--ink: #13212b;
+	--muted: #5b6b75;
+	--bg: #f3f6f6;
+	--card: #ffffff;
+	--line: #e3e9ea;
+	--off: #e9eeef; /* освободен / неактивен прозорец */
+
+	--radius-lg: 22px;
+	--radius-md: 14px;
+	--radius-sm: 10px;
+
+	font-family: 'Onest', system-ui, sans-serif;
+	color: var(--ink);
+	background: var(--bg);
+	-webkit-font-smoothing: antialiased;
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+body {
+	margin: 0;
+}
+
+button {
+	font: inherit;
+	color: inherit;
+}
+
+:focus-visible {
+	outline: 3px solid var(--primary);
+	outline-offset: 2px;
+}
+
+.num {
+	font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	* {
+		transition: none !important;
+		animation: none !important;
+	}
+}
