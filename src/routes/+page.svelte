@@ -3,6 +3,15 @@
 	import { formatEur } from '#lib/core/money.ts';
 	import type { Unit } from '#lib/core/types.ts';
 	import { demoBook as book } from '#lib/sample/demo.ts';
+	import logo from '#lib/assets/logo.svg';
+	import { asset } from '$app/paths';
+
+	const features = [
+		{ img: 'brand/spot-all-paid.webp', title: 'Кой е платил', text: 'Всеки имот е прозорец: светъл, когато е платено, червен, когато дължи.' },
+		{ img: 'brand/spot-empty-book.webp', title: 'Всичко е записано', text: 'Всяко плащане и всяка сметка остават в историята. Нищо не изчезва.' },
+		{ img: 'brand/spot-vote.webp', title: 'Решения без събрание', text: 'Допитвания и гласуване за дребните неща, с протокол накрая.' },
+		{ img: 'brand/spot-report.webp', title: 'Месечен отчет', text: 'Щом сметките на месеца са въведени, всеки съсед получава отчет.' }
+	] as const;
 
 	const s = summarize(book);
 	const categoryName = new Map(book.categories.map((c) => [c.id, c.name]));
@@ -45,11 +54,7 @@
 <div class="page">
 	<header class="top">
 		<div class="brand">
-			<svg class="mark" viewBox="0 0 24 24" aria-hidden="true">
-				<rect width="24" height="24" rx="6" fill="var(--primary)" />
-				<path d="M3.5 11 12 4l8.5 7" fill="none" stroke="var(--aqua)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-				<path d="M7 12.5v6.5c2-1 3.5-1 5 0 1.5-1 3-1 5 0v-6.5c-1.5-1-3.5-1-5 0-1.5-1-3-1-5 0zM12 12.5V19" fill="none" stroke="#fff" stroke-width="1.5" stroke-linejoin="round" />
-			</svg>
+			<img class="mark" src={logo} alt="" width="44" height="44" />
 			<div>
 				<p class="name">Domovapp</p>
 				<p class="where">{book.name}</p>
@@ -172,6 +177,19 @@
 			</ul>
 		</section>
 	</main>
+
+	<section class="features" aria-labelledby="feat-title">
+		<h2 id="feat-title">Какво ще може Domovapp</h2>
+		<ul>
+			{#each features as f (f.img)}
+				<li class="card">
+					<img src={asset(f.img)} alt="" width="120" height="120" loading="lazy" />
+					<h3>{f.title}</h3>
+					<p>{f.text}</p>
+				</li>
+			{/each}
+		</ul>
+	</section>
 
 	<footer class="foot">
 		Отворен код под лиценз AGPL-3.0. <a href="https://github.com/Upsaa/domovapp">Кодът в GitHub</a>
@@ -536,6 +554,46 @@
 	.bars .num {
 		text-align: right;
 		font-weight: 600;
+	}
+
+	/* Какво ще може */
+	.features {
+		margin-top: 36px;
+	}
+	.features ul {
+		list-style: none;
+		margin: 16px 0 0;
+		padding: 0;
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: 18px;
+	}
+	.features li {
+		text-align: center;
+	}
+	.features img {
+		display: block;
+		margin: 0 auto 8px;
+	}
+	.features h3 {
+		margin: 0 0 6px;
+		font-size: 16px;
+	}
+	.features p {
+		margin: 0;
+		font-size: 14px;
+		line-height: 1.45;
+		color: var(--muted);
+	}
+	@media (max-width: 900px) {
+		.features ul {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+	}
+	@media (max-width: 520px) {
+		.features ul {
+			grid-template-columns: 1fr;
+		}
 	}
 
 	.foot {
