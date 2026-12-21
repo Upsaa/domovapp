@@ -1,85 +1,155 @@
-import type { Cents } from './money';
+import type { Cents } from './money.ts';
 
-export type UnitId = string;
-export type CategoryId = string;
 /** Месец във вида "2026-12". */
 export type Month = string;
 
-export type UnitKind = 'apartment' | 'shop' | 'garage' | 'storage' | 'other';
+export type UnitKind =
+	| 'apartment'
+	| 'shop'
+	| 'office'
+	| 'studio'
+	| 'garage'
+	| 'parking'
+	| 'storage'
+	| 'other';
+
 export type Occupancy = 'occupied' | 'empty' | 'unknown';
+
+export interface Building {
+	id: string;
+	name: string;
+}
+
+export interface Entrance {
+	id: string;
+	buildingId: string;
+	name: string;
+}
 
 /** Самостоятелен обект: апартамент, магазин, гараж… */
 export interface Unit {
-	id: UnitId;
-	/** Както го виждат хората: „Ап. 7“. */
-	label: string;
-	floor: number;
+	id: string;
+	entranceId: string;
+	/** Както го пишат хората: "7", "7А", "Г3". */
+	number: string;
 	kind: UnitKind;
-	areaM2: number;
-	/** Идеални части от общите части като дроб: 0.0451 = 4,51 %. */
-	idealPart: number;
-	/** Живущи, които се броят по ЗУЕС чл. 51 (без деца до 6 г.). */
+	floor: number;
+	areaM2?: number;
+	/** Идеални части в проценти: 4.51 значи 4,51 %. */
+	idealPart?: number;
+	/** Всички, които живеят в имота. */
 	residents: number;
+	/** От тях деца под 6 г. — не се броят (ЗУЕС чл. 51). */
+	kidsUnder6: number;
+	/** Животни, които се извеждат навън — броят се като обитатели. */
 	pets: number;
 	occupancy: Occupancy;
-	/** Освободен от вноски. Делът му се поема от останалите имоти. */
-	exempt?: { reason: string; basis?: string };
-	/** Категории, от които имотът е изключен (напр. ток за асансьор за първи етаж). */
-	excludedFrom?: CategoryId[];
+	/** Участва ли в общите разходи и във фонд „Ремонт“. */
+	participates: boolean;
+	/** Освободен от всички вноски (RG-06). */
+	exempt?: { reason: string };
+	/** Категории, от които имотът е изключен. */
+	excludedFrom?: string[];
+	/** Пренесено при старта: + платено напред, − дълг. */
+	opening: Cents;
+	/** Контакт по желание. Пази се само на устройството. */
+	contact?: { name?: string; phone?: string; email?: string };
 }
 
-/** Как се разпределя един разход между имотите. */
-export type Rule =
-	| { type: 'equal' } // по равно на имот
-	| { type: 'perResident' } // по брой живущи (ЗУЕС чл. 51)
-	| { type: 'idealParts' } // по идеални части (ЗУЕС чл. 48, ремонти)
-	| { type: 'selected'; units: UnitId[] } // само избрани имоти, по равно
-	| { type: 'none' }; // не се разпределя, плаща се от касата
+export type Method = 'equal' | 'perResident' | 'idealParts' | 'none';
 
 export interface Category {
-	id: CategoryId;
+	id: string;
 	name: string;
-	rule: Rule;
+	method: Method;
+	/** Само за тези видове имоти (напр. ток гаражи → само гаражи). */
+	onlyKinds?: UnitKind[];
+	/** Само за тези имоти. */
+	onlyUnits?: string[];
 }
 
-/** Сметка или разход на входа за даден месец. */
+export type Scope =
+	| { level: 'all' }
+	| { level: 'building'; id: string }
+	| { level: 'entrance'; id: string };
+
+export type PaidFrom = { from: 'cash' } | { from: 'fund' } | { from: 'unit'; unitId: string };
+
+/** Сметка на входа. Записва се към месеца, в който е излязла (RG-02). */
 export interface Expense {
 	id: string;
 	month: Month;
-	categoryId: CategoryId;
+	categoryId: string;
 	amount: Cents;
+	scope: Scope;
+	/** Само за сведение: „15.11–14.12“. */
+	period?: string;
 	note?: string;
+	paid: PaidFrom;
 }
 
-/** Пари, които имот е дал в касата. */
 export interface Payment {
 	id: string;
-	unitId: UnitId;
+	unitId: string;
 	/** "2026-12-05" */
 	date: string;
 	amount: Cents;
 	method: 'cash' | 'bank';
 	note?: string;
+	/** Пореден номер на разписка (RG-13). */
+	receipt: number;
+	reversed?: { reason: string; at: string };
 }
 
-/** Делът на един имот от един разход. Изчислява се, не се въвежда ръчно. */
-export interface Charge {
-	unitId: UnitId;
-	expenseId: string;
-	month: Month;
-	categoryId: CategoryId;
+export type FundMethod = 'off' | 'fixed' | 'idealParts' | 'legalMin';
+
+export interface FundSettings {
+	method: FundMethod;
+	/** fixed: сума на имот на месец; idealParts: обща сума на месец. */
 	amount: Cents;
 }
 
-/** Цялата домова книга на един вход. */
-export interface Book {
+export interface Settings {
 	name: string;
+	address?: string;
+	/** Първият месец, воден в Domovapp. */
+	startMonth: Month;
+	/** Пари в касата към началото. */
+	openingCash: Cents;
+	fund: FundSettings;
+	/** Минимална работна заплата по години, в центове. */
+	minWage: Record<string, Cents>;
+}
+
+/** Дял на един имот: от разход или вноска за фонда. */
+export interface Charge {
+	unitId: string;
+	month: Month;
+	source: 'expense' | 'fund';
+	expenseId?: string;
+	categoryId?: string;
+	amount: Cents;
+	/** „Как е изчислено“: тегло на имота, сбор на теглата, разпределена сума. */
+	weight: number;
+	totalWeight: number;
+	base: Cents;
+}
+
+export interface Closure {
+	month: Month;
+	at: string;
+	/** Дяловете, замразени при приключването (RG-15). */
+	charges: Charge[];
+}
+
+/** Цялата домова книга на една етажна собственост. */
+export interface Book {
+	settings: Settings;
+	buildings: Building[];
+	entrances: Entrance[];
 	units: Unit[];
 	categories: Category[];
 	expenses: Expense[];
 	payments: Payment[];
-	/** Пренесено от минали години по имот: + е платено напред, − е дълг. */
-	opening: Record<UnitId, Cents>;
-	/** Пари в касата в началото на периода. */
-	openingCash: Cents;
+	closures: Closure[];
 }

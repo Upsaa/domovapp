@@ -1,0 +1,169 @@
+<script lang="ts">
+	import type { Account } from '../core/ledger.ts';
+	import { formatEur } from '../core/money.ts';
+	import { monthLabel } from '../core/months.ts';
+	import type { Book, Charge } from '../core/types.ts';
+	import { dateBg, STATUS_SIGN, STATUS_TEXT } from './labels.ts';
+
+	interface Props {
+		book: Book;
+		account: Account;
+		charges: Charge[];
+		unitId: string;
+	}
+	let { book, account, charges, unitId }: Props = $props();
+
+	const unit = $derived(book.units.find((u) => u.id === unitId)!);
+	const catName = $derived(new Map(book.categories.map((c) => [c.id, c.name])));
+	const fmtW = (w: number) => (Number.isInteger(w) ? String(w) : w.toLocaleString('bg-BG', { maximumFractionDigits: 3 }));
+
+	const months = $derived.by(() => {
+		const out = new Map<string, { total: number; items: { name: string; amount: number; how: string }[] }>();
+		for (const c of charges.filter((c) => c.unitId === unitId)) {
+			const m = out.get(c.month) ?? { total: 0, items: [] };
+			m.total += c.amount;
+			const name = c.source === 'fund' ? 'Фонд „Ремонт“' : (catName.get(c.categoryId ?? '') ?? 'Разход');
+			const how = c.totalWeight > 1 || c.weight !== 1 ? `${fmtW(c.weight)} от ${fmtW(c.totalWeight)} × ${formatEur(c.base)}` : '';
+			m.items.push({ name, amount: c.amount, how });
+			out.set(c.month, m);
+		}
+		return [...out.entries()].sort(([a], [b]) => b.localeCompare(a));
+	});
+	const payments = $derived(book.payments.filter((p) => p.unitId === unitId).sort((a, b) => b.date.localeCompare(a.date)));
+	const ownExpenses = $derived(book.expenses.filter((e) => e.paid.from === 'unit' && e.paid.unitId === unitId));
+</script>
+
+<div class="acc">
+	<div class="spread">
+		<h2>Имот {unit.number}</h2>
+		<span class={['badge', account.status]}>{STATUS_SIGN[account.status]} {STATUS_TEXT[account.status]}</span>
+	</div>
+	<p class={['bal', 'num', account.status]}>{formatEur(account.balance, { sign: true })}</p>
+	{#if unit.exempt}<p class="muted small">{unit.exempt.reason}. Не плаща вноски; делът му се поема от останалите.</p>{/if}
+	<dl class="rows">
+		<div><dt>Пренесено при старта</dt><dd class="num">{formatEur(account.opening, { sign: true })}</dd></div>
+		<div><dt>Платено</dt><dd class="num">{formatEur(account.paid, { sign: true })}</dd></div>
+		{#if account.paidExpenses}<div><dt>Платени лично разходи на входа</dt><dd class="num">{formatEur(account.paidExpenses, { sign: true })}</dd></div>{/if}
+		<div><dt>Дял от сметките на входа</dt><dd class="num">{formatEur(-account.charged)}</dd></div>
+		{#if account.fund}<div><dt>Фонд „Ремонт“</dt><dd class="num">{formatEur(-account.fund)}</dd></div>{/if}
+	</dl>
+
+	{#each months as [month, m] (month)}
+		<details class="month">
+			<summary><span>{monthLabel(month)}</span><span class="num">{formatEur(m.total)}</span></summary>
+			<ul>
+				{#each m.items as it, i (i)}
+					<li>
+						<span>{it.name}{#if it.how}<small class="how">{it.how}</small>{/if}</span>
+						<span class="num">{formatEur(it.amount)}</span>
+					</li>
+				{/each}
+			</ul>
+		</details>
+	{/each}
+
+	{#if payments.length || ownExpenses.length}
+		<h3>Плащания</h3>
+		<ul class="pays">
+			{#each payments as p (p.id)}
+				<li class={[p.reversed && 'off']}>
+					<span>№ {p.receipt}, {dateBg(p.date)}, {p.method === 'cash' ? 'в брой' : 'по банка'}{#if p.reversed} (сторнирано){/if}</span>
+					<span class="num">{formatEur(p.amount, { sign: true })}</span>
+				</li>
+			{/each}
+			{#each ownExpenses as e (e.id)}
+				<li><span>Платен лично разход: {catName.get(e.categoryId)} ({monthLabel(e.month)})</span><span class="num">{formatEur(e.amount, { sign: true })}</span></li>
+			{/each}
+		</ul>
+	{/if}
+</div>
+
+<style>
+	h2 {
+		margin: 0;
+		font-size: 20px;
+	}
+	h3 {
+		margin: 16px 0 6px;
+		font-size: 15px;
+	}
+	.bal {
+		margin: 8px 0 4px;
+		font-size: 36px;
+		font-weight: 700;
+		letter-spacing: -1px;
+	}
+	.bal.owes {
+		color: var(--due);
+	}
+	.bal.paid {
+		color: var(--primary);
+	}
+	.bal.exempt {
+		color: var(--muted);
+	}
+	.rows {
+		margin: 12px 0 4px;
+		padding: 0;
+	}
+	.rows div,
+	.month summary,
+	.month li,
+	.pays li {
+		display: flex;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 7px 0;
+		font-size: 14px;
+	}
+	.rows div {
+		border-top: 1px solid var(--line);
+	}
+	.rows dt {
+		color: var(--muted);
+	}
+	.rows dd {
+		margin: 0;
+		font-weight: 600;
+	}
+	.month {
+		border-top: 1px solid var(--line);
+	}
+	.month summary {
+		cursor: pointer;
+		font-weight: 600;
+		list-style: none;
+	}
+	.month summary::-webkit-details-marker {
+		display: none;
+	}
+	.month summary span:first-child::before {
+		content: '▸ ';
+		color: var(--muted);
+	}
+	.month[open] summary span:first-child::before {
+		content: '▾ ';
+	}
+	.month ul,
+	.pays {
+		list-style: none;
+		margin: 0;
+		padding: 0 0 6px 14px;
+	}
+	.pays {
+		padding-left: 0;
+	}
+	.month li,
+	.pays li {
+		padding: 4px 0;
+		color: var(--muted);
+	}
+	.how {
+		display: block;
+		font-size: 12px;
+		color: #8a98a1;
+	}
+	li.off {
+		text-decoration: line-through;
+	}
+</style>

@@ -1,0 +1,27 @@
+import type { Month } from './types.ts';
+
+export function monthOf(date: Date | string): Month {
+	if (typeof date === 'string') return date.slice(0, 7);
+	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function addMonths(m: Month, n: number): Month {
+	const [y, mo] = m.split('-').map(Number);
+	const d = new Date(y, mo - 1 + n, 1);
+	return monthOf(d);
+}
+
+/** Всички месеци от from до to включително. */
+export function monthRange(from: Month, to: Month): Month[] {
+	const out: Month[] = [];
+	for (let m = from; m <= to; m = addMonths(m, 1)) out.push(m);
+	return out;
+}
+
+export function isMonth(s: string): boolean {
+	return /^\d{4}-(0[1-9]|1[0-2])$/.test(s);
+}
+
+export function monthLabel(m: Month): string {
+	return new Date(`${m}-01T12:00:00`).toLocaleDateString('bg-BG', { month: 'long', year: 'numeric' });
+}

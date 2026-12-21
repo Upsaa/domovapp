@@ -1,0 +1,97 @@
+<script lang="ts">
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+	import { onMount } from 'svelte';
+	import { downloadBackup } from '#lib/store/backup.ts';
+	import { store } from '#lib/store/book.svelte.ts';
+	import { currentId } from '#lib/store/db.ts';
+	import Brand from '#lib/ui/Brand.svelte';
+
+	let { children } = $props();
+
+	onMount(async () => {
+		if (!(await store.load(currentId()))) goto(resolve('/'));
+	});
+
+	const tabs = [
+		{ href: '/app', label: 'Табло' },
+		{ href: '/app/units', label: 'Имоти' },
+		{ href: '/app/expenses', label: 'Сметки' },
+		{ href: '/app/payments', label: 'Плащания' },
+		{ href: '/app/history', label: 'История' },
+		{ href: '/app/settings', label: 'Настройки' }
+	] as const;
+	const active = (href: string) => {
+		const p = page.url.pathname.replace(/\/$/, '');
+		const h = resolve(href as '/app');
+		return href === '/app' ? p === h : p.startsWith(h);
+	};
+
+	async function backup() {
+		if (!store.rec) return;
+		downloadBackup(store.rec);
+		await store.markBackup();
+	}
+</script>
+
+{#if store.loading}
+	<p class="wrap muted">Зареждане…</p>
+{:else if store.book}
+	<div class="wrap">
+		<header class="spread top">
+			<Brand sub={store.book.settings.name} />
+			<nav aria-label="Раздели">
+				{#each tabs as t (t.href)}
+					<a href={resolve(t.href)} class={[active(t.href) && 'on']} aria-current={active(t.href) ? 'page' : undefined}>{t.label}</a>
+				{/each}
+			</nav>
+		</header>
+		{#if store.needsBackup}
+			<div class="notice warn spread bk">
+				<span>Данните са само в този браузър. Изтеглете архив, за да не се загубят при почистване на браузъра.</span>
+				<button class="btn small" onclick={backup}>Изтегли архив</button>
+			</div>
+		{/if}
+		{@render children()}
+	</div>
+{/if}
+
+<style>
+	.top {
+		margin-bottom: 18px;
+	}
+	nav {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px;
+		background: #fff;
+		border: 1px solid var(--line);
+		border-radius: 999px;
+		padding: 4px;
+	}
+	nav a {
+		padding: 7px 14px;
+		border-radius: 999px;
+		color: var(--ink);
+		text-decoration: none;
+		font-size: 14px;
+		font-weight: 500;
+	}
+	nav a.on {
+		background: var(--primary);
+		color: #fff;
+	}
+	.bk {
+		margin-bottom: 16px;
+	}
+	@media (max-width: 700px) {
+		nav {
+			border-radius: var(--radius-md);
+			width: 100%;
+		}
+		nav a {
+			padding: 6px 10px;
+		}
+	}
+</style>
