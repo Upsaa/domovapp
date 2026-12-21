@@ -62,7 +62,7 @@ function build(): Book {
 			expenses.push({ id: newId('x'), month: months[i], categoryId: cat(name), amount: cents(eur), scope: { level: 'all' }, paid: { from: 'cash' }, period: undefined })
 		);
 	}
-	expenses.push({ id: newId('x'), month: '2026-11', categoryId: cat('Ремонти'), amount: cents(186), scope: { level: 'all' }, paid: { from: 'fund' }, note: 'Нова брава на входната врата на вход А' });
+	expenses.push({ id: newId('x'), month: '2026-11', categoryId: cat('Ремонти'), amount: cents(186), scope: { level: 'all' }, paid: { from: 'cash' }, note: 'Нова брава на входната врата на вход А' });
 	expenses.push({ id: newId('x'), month: '2026-12', categoryId: cat('Други'), amount: cents(4.8), scope: { level: 'all' }, paid: { from: 'unit', unitId: b.units[6].id }, note: 'Крушки — купени от съсед' });
 	b.expenses = expenses;
 
