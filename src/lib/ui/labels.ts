@@ -1,7 +1,7 @@
 import { formatEur } from '../core/money.ts';
 import { monthLabel } from '../core/months.ts';
-import { fundAt, unitAt, type UnitState } from '../core/timeline.ts';
-import type { Category, FundMethod, FundSettings, Method, Occupancy, Settings, Unit, UnitKind } from '../core/types.ts';
+import { fundAt, sharesAt, unitAt, type SharesRule, type UnitState } from '../core/timeline.ts';
+import type { Category, FundMethod, FundSettings, Method, Occupancy, Settings, ShareTo, Unit, UnitKind } from '../core/types.ts';
 import type { Status } from '../core/ledger.ts';
 
 export const KIND: Record<UnitKind, string> = {
@@ -39,6 +39,15 @@ export const COLLECT: Record<'included' | 'separate', string> = {
 	included: 'Включен е в това, което имотът внася',
 	separate: 'Събира се отделно и има своя сметка'
 };
+
+/** Кой поема дела на тези, които не плащат (RG-45). */
+export const SHARE_TO: Record<ShareTo, string> = {
+	others: 'се поема от останалите: те плащат малко повече',
+	cash: 'остава за касата: останалите плащат само своя дял'
+};
+const SHARE_SHORT: Record<ShareTo, string> = { others: 'от останалите', cash: 'от касата' };
+export const sharesText = (s: SharesRule) => `делът на освободените ${SHARE_SHORT[s.exempt]}, на етаж без категория ${SHARE_SHORT[s.excluded]}`;
+export const sharesHistory = (s: Settings) => (s.shares?.past ?? []).map((p) => `преди ${monthLabel(p.before)}: ${sharesText(p.was)}, после: ${sharesText(sharesAt(s, p.before))}`);
 
 export const STATUS_TEXT: Record<Status, string> = { paid: 'Платено', owes: 'Дължи', exempt: 'Освободен' };
 export const STATUS_SIGN: Record<Status, string> = { paid: '✓', owes: '!', exempt: '—' };

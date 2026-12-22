@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { chargesForMonth, checks, hasFund, unpaidExpenses } from '#lib/core/ledger.ts';
+	import { cashShare, chargesForMonth, checks, hasFund, unpaidExpenses } from '#lib/core/ledger.ts';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
 	import { addMonths, lastDayOf, monthLabel, monthOf } from '#lib/core/months.ts';
 	import { holderOrFirst, holdersOf, isClosed, newId } from '#lib/core/ops.ts';
@@ -22,6 +22,7 @@
 	const list = $derived(book.expenses.filter((e) => e.month === month));
 	const total = $derived(list.reduce((s, e) => s + e.amount, 0));
 	const issues = $derived(checks(book, month));
+	const fromCash = $derived(cashShare(chargesForMonth(book, month)));
 	const kinds = $derived(kindsIn(book.units));
 	const catName = $derived(new Map(book.categories.map((c) => [c.id, c.name])));
 	const monthPayments = $derived(book.payments.filter((p) => !p.reversed && monthOf(p.date) === month).reduce((s, p) => s + p.amount, 0));
@@ -228,6 +229,7 @@
 					</tbody>
 				</table>
 			</div>
+			{#if fromCash}<p class="muted small">Остава за касата: <strong class="num">{formatEur(fromCash)}</strong> — делът на имотите, които не плащат.</p>{/if}
 		{:else}
 			<p class="muted">Няма въведени сметки за този месец.</p>
 		{/if}

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { accounts, allCharges } from '../core/ledger.ts';
 import { importBook } from './importer.ts';
 import { decode, parseCsv, parseHtml, readFile, readText } from './read.ts';
-import { bodyStart, categoriesIn, compareDues, firstMonth, guess, hasExtras, headMonth, parseAmount, parseUnit, translate, type MigrationOptions, type Table } from './tables.ts';
+import { bodyStart, categoriesIn, compareBalances, compareDues, firstMonth, guess, guessExempt, hasBalances, hasExtras, headMonth, lastMonth, parseAmount, parseUnit, translate, type MigrationOptions, type Table } from './tables.ts';
 import type { Cell } from './xlsx.ts';
 
 const TODAY = '2026-12-22';
@@ -211,5 +211,70 @@ describe('не се внася грешно мълчаливо', () => {
 		const x = run([table([['Дата', 'Имот', 'Сума', 'Разписка №'], ['5.12.2026', 1, 5, 1], ['6.12.2026', 2, 5, 1]], 'p')]);
 		expect(errs(x)).toEqual([]);
 		expect(x.r.book!.payments.map((p) => p.receipt)).toEqual([1, 2]);
+	});
+});
+
+describe('остатъци от таблица по месеци (RG-46)', () => {
+	// Имот 1 дължи от преди, 4 е освободен, 5 е запазен ред. „Предишни години“ е в лева.
+	const own = () =>
+		guess(
+			[
+				['Ап. №', 'Обитаван/необитаван', 'Ноември', 'Декември', '2026г.', 'Предишни Години', 'Платено 2026', 'Каса на Ап.', 'Оставащи'],
+				[1, 'Обитаван', 1, 2, 3, -19.5583, 5, -5, -8],
+				[2, 'Обитаван', 1, 2, 3, 19.5583, null, 10, 7],
+				[3, 'необитаван', 1, 2, 3, 0, 3, 3, 0],
+				[4, 'Обитаван', null, null, 0, 3.91166, null, 2, 2],
+				[5, '-', '-', '-', '-', '-', '-', '-', '-'],
+				[null, null, null, 'общ разход:', 9, null, 8, 10, 1]
+			],
+			'Сметки на апартамент 2026',
+			'd',
+			2026
+		);
+	const list = () => table([['Ап. №', 'Етаж', 'Площ'], [1, 1, 50], [2, 1, 50], [3, 2, 50], [4, 2, 50], [5, null, null]], 'u');
+	const bills = () => table([['Разход', 'Ноември', 'Декември'], ['Ток', 4, 8]], 'e');
+	const free = { units: '4', reason: 'Домоуправител' };
+
+	it('познава колоните, левовете и освободения имот', () => {
+		const t = own();
+		expect([t.kind, t.bgn, t.bgnOpening]).toEqual(['gridDue', false, true]);
+		expect(['opening', 'paid', 'balance'].map((f) => t.cols.indexOf(f))).toEqual([5, 6, 8]);
+		expect([hasBalances([t]), hasBalances([bills()]), guessExempt([t]), lastMonth([t])]).toEqual([true, false, ['4'], '2026-12']);
+	});
+	it('само остатъците: нито сметки, нито плащания, салдата са крайните', () => {
+		const x = run([list(), own(), bills()], { balancesOnly: true, startMonth: '2027-01', exempt: free, shares: { exempt: 'cash', excluded: 'others' }, floors: { Ток: '1' }, methods: { Ток: 'equal' } });
+		expect(errs(x)).toEqual([]);
+		const b = x.r.book!;
+		expect(b.units.map((u) => [u.number, u.opening])).toEqual([['1', -800], ['2', 700], ['3', 0], ['4', 200]]);
+		expect([b.expenses.length, b.payments.length, x.dues.length, x.balances.length]).toEqual([0, 0, 0, 0]);
+		expect([b.units[3].exempt, b.settings.shares, b.settings.startMonth]).toEqual([{ reason: 'Домоуправител' }, { exempt: 'cash', excluded: 'others' }, '2027-01']);
+		// Правилата остават за новите сметки.
+		expect(b.categories.map((c) => [c.name, c.method, c.exceptFloors])).toEqual([['Ток', 'equal', [1]]]);
+		expect(x.notes.map((n) => n.text).join()).toContain('Имот 5 е само номер с тирета');
+	});
+	it('с историята: остатък отпреди + платено − дялове = вашият остатък', () => {
+		const x = run([list(), own(), bills()], { startMonth: '2026-11', exempt: free, shares: { exempt: 'cash', excluded: 'others' }, methods: { Ток: 'equal' } });
+		expect(errs(x)).toEqual([]);
+		const b = x.r.book!;
+		expect(b.units.map((u) => u.opening)).toEqual([-1000, 1000, 0, 200]);
+		expect(b.payments.map((p) => [p.amount, p.date])).toEqual([[500, TODAY], [300, TODAY]]);
+		expect(compareBalances(b, x.balances, '2026-12')).toMatchObject({ level: 'info', text: expect.stringContaining('за всички 4 имота') });
+		expect(compareDues(b, x.dues)!.level).toBe('info');
+		expect(x.notes.some((n) => n.text.includes('броят два пъти'))).toBe(false);
+	});
+	it('ако делът на неплащащите е сметнат другояче, го подсказва', () => {
+		const x = run([list(), own(), bills()], { startMonth: '2026-11', exempt: free, methods: { Ток: 'equal' } });
+		expect(compareDues(x.r.book!, x.dues)!.text).toMatch(/при 3 от 3 имота.*делът на освободените остава за касата, всичко съвпада/s);
+		expect(compareBalances(x.r.book!, x.balances, '2026-12')!.level).toBe('warn');
+	});
+	it('остатък в две таблици и непознат освободен имот са грешка', () => {
+		const u = table([['Ап. №', 'Етаж', 'Дължи'], [1, 1, 8], [2, 1, null], [3, 2, null], [4, 2, null]], 'u');
+		expect(errs(run([u, own()], { balancesOnly: true, startMonth: '2027-01' }))[0]).toContain('остатък в две таблици');
+		expect(errs(run([list(), own()], { balancesOnly: true, startMonth: '2027-01', exempt: { units: '4, 77', reason: 'х' } }))[0]).toContain('77 го няма');
+	});
+	it('„Платено“ до месеците с платеното не се брои втори път', () => {
+		const t = guess([['Ап.', 'Ноември', 'Декември', 'Платено', 'Остатък'], [1, 5, 5, 10, 3], [2, 5, null, 5, -2]], 'Плащания', 'p', 2026);
+		expect([t.kind, t.cols]).toEqual(['gridPay', ['number', 'm:2026-11', 'm:2026-12', '', 'balance']]);
+		expect(run([t], { startMonth: '2026-11' }).r.book!.payments.map((p) => p.amount)).toEqual([500, 500, 500]);
 	});
 });

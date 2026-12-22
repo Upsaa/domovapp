@@ -17,14 +17,18 @@ export function backupFileName(name: string, date = new Date(), people = true): 
 }
 
 /** withPeople = false: архив без имена и телефони — за споделяне или за помощ. */
-export function downloadBackup(rec: StoredBook, withPeople = true): void {
+export function backupText(rec: StoredBook, withPeople = true): string {
 	const data: BackupFile = {
 		format: 'domovapp',
 		version: FORMAT_VERSION,
 		exportedAt: new Date().toISOString(),
 		book: { id: rec.id, name: rec.name, entries: rec.entries, people: withPeople ? rec.people : {} }
 	};
-	const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+	return JSON.stringify(data, null, 1);
+}
+
+export function downloadBackup(rec: StoredBook, withPeople = true): void {
+	const blob = new Blob([backupText(rec, withPeople)], { type: 'application/json' });
 	const a = document.createElement('a');
 	a.href = URL.createObjectURL(blob);
 	a.download = backupFileName(rec.name, new Date(), withPeople);

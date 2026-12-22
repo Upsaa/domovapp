@@ -8,12 +8,12 @@ import { isMonth, monthOf } from '../core/months.ts';
 import { apply, check, newId, type Op } from '../core/ops.ts';
 import { changeUnit } from '../core/timeline.ts';
 import { DEFAULT_CATEGORIES, MIN_WAGE } from '../core/setup.ts';
-import type { Book, Category, Expense, FundMethod, Method, Occupancy, PaidFrom, Payment, Scope, Settings, Unit, UnitKind } from '../core/types.ts';
+import type { Book, Category, Expense, FundMethod, Method, Occupancy, PaidFrom, Payment, Scope, Settings, ShareTo, Unit, UnitKind } from '../core/types.ts';
 import type { Cell, Sheet } from './xlsx.ts';
 
-export const TEMPLATE_VERSION = '0.4';
+export const TEMPLATE_VERSION = '0.5';
 /** По-стари шаблони, които се четат без бележка: новите колони просто ги няма. */
-const READABLE = ['0.2', '0.3', TEMPLATE_VERSION];
+const READABLE = ['0.2', '0.3', '0.4', TEMPLATE_VERSION];
 
 /** error — файлът не може да се внесе; warn — провери го; info — за сведение. */
 export type Level = 'error' | 'warn' | 'info';
@@ -100,6 +100,10 @@ const ON_SALE = dictionary<'keep' | 'reset'>([
 	['keep', ['Остава към имота']],
 	['reset', ['Нулира се']]
 ]);
+const SHARE = dictionary<ShareTo>([
+	['others', ['От останалите', 'Останалите']],
+	['cash', ['От касата', 'Касата', 'За касата']]
+]);
 const YES_NO = dictionary<boolean>([
 	[true, ['Да']],
 	[false, ['Не']]
@@ -141,7 +145,9 @@ export const FIELDS = [
 	'Годишна вноска, необитаван имот',
 	'Срок за годишната вноска',
 	'Кои имоти дължат годишна вноска',
-	'При продажба на имот сметката'
+	'При продажба на имот сметката',
+	'Делът на освободен имот',
+	'Делът на етаж, който не плаща категория'
 ] as const;
 type Field = (typeof FIELDS)[number];
 
@@ -372,7 +378,8 @@ export function importBook(sheets: Sheet[], today: string): ImportResult {
 		holders: cashier ? [{ id: 'main', name: 'Домоуправител' }, { id: 'k', name: 'Касиер' }] : undefined,
 		openingHolder: cashier ? openingHolder : undefined,
 		annual: occupied || empty ? { occupied: occupied ?? 0, empty: empty ?? 0, dueMonth, onlyKinds: annualKinds } : undefined,
-		onSale: fieldWord(ON_SALE, 'При продажба на имот сметката') ?? 'keep'
+		onSale: fieldWord(ON_SALE, 'При продажба на имот сметката') ?? 'keep',
+		shares: { exempt: fieldWord(SHARE, 'Делът на освободен имот') ?? 'others', excluded: fieldWord(SHARE, 'Делът на етаж, който не плаща категория') ?? 'others' }
 	};
 	if (!fields.has('Пари в касата в началото')) add('warn', S, undefined, 'Няма „Пари в касата в началото“ — приема се 0,00 €.');
 

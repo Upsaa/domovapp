@@ -2,7 +2,7 @@
 	import { annualStatus, fundIsSeparate, type Account } from '../core/ledger.ts';
 	import { formatEur } from '../core/money.ts';
 	import { monthLabel, monthOf } from '../core/months.ts';
-	import { unitAt } from '../core/timeline.ts';
+	import { sharesAt, unitAt } from '../core/timeline.ts';
 	import type { Book, Charge } from '../core/types.ts';
 	import { ANNUAL_TEXT, dateBg, STATUS_SIGN, STATUS_TEXT, todayIso } from './labels.ts';
 
@@ -45,7 +45,7 @@
 	<p class={['bal', 'num', account.status]}>{formatEur(account.balance, { sign: true })}</p>
 	{#if others.length}<p class="muted small">Общ собственик с {others.map((u) => u.number).join(', ')}. Статусът е според общата им сметка.</p>{/if}
 	{#if separate}<p class="small">Поддръжка: <strong class={['num', account.balance - account.fundBalance < 0 && 'due']}>{formatEur(account.balance - account.fundBalance, { sign: true })}</strong> · Фонд „Ремонт“: <strong class={['num', account.fundBalance < 0 && 'due']}>{formatEur(account.fundBalance, { sign: true })}</strong></p>{/if}
-	{#if unit.exempt}<p class="muted small">{unit.exempt.reason}. Не плаща вноски; делът му се поема от останалите.</p>{/if}
+	{#if unit.exempt}<p class="muted small">{unit.exempt.reason}. Не плаща вноски. Делът му {sharesAt(book.settings, monthOf(new Date())).exempt === 'cash' ? 'остава за касата' : 'се поема от останалите'}.</p>{/if}
 	{#if annual.state !== 'none'}
 		<p class={['annual', annual.state]}>{ANNUAL_TEXT[annual.state]} ({annual.year}): {formatEur(annual.paid)} от {formatEur(annual.expected)}{annual.state === 'pending' ? `, срок ${dateBg(annual.due)}` : ''}</p>
 	{/if}

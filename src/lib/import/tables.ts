@@ -2,10 +2,11 @@
  * „Преводач“ на чужди таблици (RG-43): справка от друго приложение или своя таблица → листовете на
  * нашия шаблон. Проверките и прегледът после са същите като при шаблона (importer.ts).
  */
-import { chargesForMonth } from '../core/ledger.ts';
+import { accounts, allCharges, chargesForMonth } from '../core/ledger.ts';
 import { formatEur, type Cents } from '../core/money.ts';
 import { monthLabel } from '../core/months.ts';
 import { LIVING_KINDS } from '../core/setup.ts';
+import { SHARES_DEFAULT, type SharesRule } from '../core/timeline.ts';
 import type { Book, FundMethod, Method, UnitKind } from '../core/types.ts';
 import { COLUMNS, fold, isBlank, KINDS, MONTHS, METHOD_WORD, key, KIND_WORD, readDate, readMonth, text } from './importer.ts';
 import type { Cell, Sheet } from './xlsx.ts';
@@ -17,7 +18,7 @@ export const TABLE_KIND: Record<TableKind, string> = {
 	payments: 'Плащания (ред за всяко плащане)',
 	expenses: 'Сметки на входа (ред за всяка сметка)',
 	gridPay: 'Платено по месеци (имоти × месеци)',
-	gridDue: 'Начислено по месеци (имоти × месеци), само за сверка',
+	gridDue: 'Начислено по месеци и остатъци (имоти × месеци)',
 	gridExp: 'Сметки по месеци (категории × месеци)',
 	skip: 'Не я внасяй'
 };
@@ -78,12 +79,20 @@ const FIELDS: Record<'units' | 'payments' | 'expenses', Record<string, [string, 
 
 /** Какво за имота може да има до месеците. */
 const GRID_UNIT = ['number', 'entrance', 'building', 'occupancy'];
+/** Сборни колони до месеците: „Предишни години“, „Платено 2026“, „Оставащи“. Годината в заглавието не пречи. */
+const GRID_SUM: Record<string, [string, string[]]> = {
+	opening: ['Остатък отпреди', ['остатък отпреди', 'предишни години', 'предишна година', 'предходни години', 'предходна година', 'минали години', 'минала година', 'отпреди', 'пренесено', 'стар остатък', 'старо салдо', 'начално салдо']],
+	paid: ['Платено общо', ['платено общо', 'платено', 'общо платено', 'внесено', 'внесено общо', 'общо внесено', 'платена сума']],
+	balance: ['Остатък сега (плюс или минус)', ['остатък сега', 'остатък', 'оставащи', 'оставащо', 'остава', 'салдо', 'крайно салдо', 'баланс', 'лична сметка']],
+	owes: ['Дължи сега', ['дължи', 'дължи сега', 'дължимо', 'общо дължимо', 'неплатено', 'за плащане', 'задължение']]
+};
 const EXTRAS = ['storage', 'garage', 'parking'] as const;
 export const isGrid = (k: TableKind) => k === 'gridPay' || k === 'gridDue' || k === 'gridExp';
 
 export function fieldsFor(kind: TableKind): Array<{ id: Field; label: string }> {
 	if (kind === 'skip') return [];
-	if (kind === 'gridPay' || kind === 'gridDue') return GRID_UNIT.map((id) => ({ id, label: FIELDS.units[id][0] }));
+	// Платеното по месеци вече е в самите месеци.
+	if (kind === 'gridPay' || kind === 'gridDue') return [...GRID_UNIT.map((id) => ({ id, label: FIELDS.units[id][0] })), ...Object.entries(GRID_SUM).filter(([id]) => id !== 'paid' || kind === 'gridDue').map(([id, [label]]) => ({ id, label }))];
 	if (kind === 'gridExp') return [{ id: 'category', label: 'Категория' }];
 	return Object.entries(FIELDS[kind]).map(([id, [label]]) => ({ id, label }));
 }
@@ -92,6 +101,7 @@ const words = (c: Cell | undefined) => key(text(c).replace(/№/g, ' номер�
 const LOOKUP = Object.fromEntries(
 	Object.entries(FIELDS).map(([kind, fields]) => [kind, new Map(Object.entries(fields).flatMap(([id, [, list]]) => list.map((w) => [words(w), id] as const)))])
 ) as Record<keyof typeof FIELDS, Map<string, string>>;
+const SUMS = new Map(Object.entries(GRID_SUM).flatMap(([id, [, list]]) => list.map((w) => [words(w), id] as const)));
 
 export interface Table {
 	id: string;
@@ -105,6 +115,8 @@ export interface Table {
 	cols: Field[];
 	/** Сумите са в лева. */
 	bgn: boolean;
+	/** Само „Остатък отпреди“ е в лева: стар дълг в таблица, която после е минала на евро. */
+	bgnOpening: boolean;
 	/** Какво значи минус в колоната „Салдо“. */
 	minus: 'owes' | 'ahead';
 	/** Година за месеци без година. */
@@ -164,7 +176,8 @@ export function mapColumns(rows: Cell[][], head: number, kind: TableKind, year: 
 			if (!isBlank(top[i])) current = headMonth(top[i], year);
 			if (!current) {
 				const w = words(top[i]);
-				if (kind !== 'gridExp') take(i, GRID_UNIT.find((id) => LOOKUP.units.get(w) === id));
+				const sum = SUMS.get(w.replace(/(^| )(19|20)\d\d( г)?(?= |$)/g, ' ').trim());
+				if (kind !== 'gridExp') take(i, GRID_UNIT.find((id) => LOOKUP.units.get(w) === id) ?? (sum === 'paid' && kind === 'gridPay' ? undefined : sum));
 				else take(i, LOOKUP.expenses.get(w) === 'category' ? 'category' : undefined);
 				continue;
 			}
@@ -234,11 +247,30 @@ export function guess(all: Cell[][], source: string, id: string, year: number): 
 			if (score > best.score) best = { kind, head, score };
 		}
 	});
-	const t: Table = { id, source, rows, kind: best.kind, head: best.head, cols: mapColumns(rows, best.head, best.kind, year), bgn: false, minus: 'owes', year };
+	const t: Table = { id, source, rows, kind: best.kind, head: best.head, cols: mapColumns(rows, best.head, best.kind, year), bgn: false, bgnOpening: false, minus: 'owes', year };
 	// Валутата личи от заглавието или от първите клетки.
 	const sample = rows.slice(0, 30).flat().filter((c) => typeof c === 'string').join(' ');
 	t.bgn = /(^|[\s(\d])(лв|лева|bgn)([\s.),]|$)/i.test(sample) && !/€|евро|eur/i.test(sample);
+	t.bgnOpening = !t.bgn && openingInBgn(t);
 	return t;
+}
+
+/** Остатък отпреди + платено − начислено = остатък сега. Ако излиза само след делене на курса, старото е в лева. */
+function openingInBgn(t: Table): boolean {
+	const at = (f: string) => t.cols.indexOf(f);
+	if (at('opening') < 0 || at('balance') < 0) return false;
+	let bgn = 0;
+	let eur = 0;
+	for (const r of t.rows.slice(bodyStart(t))) {
+		const n = (i: number) => (i < 0 ? 0 : (parseAmount(r[i]) ?? 0));
+		const old = n(at('opening'));
+		if (!old || !parseUnit(r[at('number')])) continue;
+		const due = t.cols.reduce((s, f, i) => s + (f.startsWith('m:') ? n(i) : 0), 0);
+		const rest = n(at('balance')) - n(at('paid')) + due;
+		if (Math.abs(old / BGN - rest) < 0.02) bgn++;
+		else if (Math.abs(old - rest) < 0.02) eur++;
+	}
+	return bgn > eur;
 }
 
 /** Етаж на имотите извън жилищните етажи, както в съветника. */
@@ -337,6 +369,13 @@ export interface MigrationOptions {
 	payers?: Record<string, Payer>;
 	/** Гаражите, паркоместата и мазетата плащат ли и фонда. */
 	extrasFund?: boolean;
+	/** Само остатъците: старите сметки и плащания не се внасят, а личните сметки започват от „Остатък сега“. */
+	balancesOnly?: boolean;
+	/** Освободени имоти: „29“ или „29, вх. Б ап. 3“. */
+	exempt?: { units: string; reason: string };
+	/** Етажи, които не плащат дадена категория: „1“. */
+	floors?: Record<string, string>;
+	shares?: SharesRule;
 	/** По колко апартамента има на етаж, когато етажите липсват. */
 	perFloor?: number;
 	/** Днес: плащане за текущия месец без ден получава тази дата. */
@@ -356,7 +395,11 @@ export interface Translated {
 	notes: Array<{ level: 'error' | 'warn'; origin?: Origin; text: string }>;
 	/** Начисленото по старата таблица — за сверка. */
 	dues: Due[];
+	/** Остатъците по старата таблица, + платено напред — за сверка, когато се внася и историята. */
+	balances: Balance[];
 }
+
+export type Balance = Omit<Due, 'month'>;
 
 export interface Due {
 	entrance: string;
@@ -417,6 +460,38 @@ export function firstMonth(tables: Table[]): string | null {
 	return min;
 }
 
+/** Последният месец, за който в таблиците има число. */
+export function lastMonth(tables: Table[]): string | null {
+	let max: string | null = null;
+	for (const t of tables.filter((x) => isGrid(x.kind)))
+		t.cols.forEach((f, i) => {
+			if (f.startsWith('m:') && (!max || f.slice(2) > max) && t.rows.slice(bodyStart(t)).some((r) => parseAmount(r[i]))) max = f.slice(2);
+		});
+	return max;
+}
+
+const gridsWith = (tables: Table[], ...fields: string[]) => tables.filter((t) => (t.kind === 'gridDue' || t.kind === 'gridPay') && fields.some((f) => t.cols.includes(f)));
+/** Има ли в таблица по месеци крайни остатъци — тогава може да се внесат само те. */
+export const hasBalances = (tables: Table[]) => gridsWith(tables, 'balance', 'owes').length > 0;
+
+/** Имот само с тирета: запазен ред, а не истински имот. */
+const dashes = (t: Table, r: Cell[]) => {
+	const rest = r.filter((c, i) => t.cols[i] !== 'number' && !isBlank(c));
+	return rest.length > 0 && rest.every((c) => /^[-–—]+$/.test(text(c)));
+};
+
+/** Имоти без нито едно начисление, когато почти всички други имат: вероятно са освободени. */
+export function guessExempt(tables: Table[]): string[] {
+	const out: string[] = [];
+	for (const t of tables.filter((x) => x.kind === 'gridDue')) {
+		const n = t.cols.indexOf('number');
+		const rows = t.rows.slice(bodyStart(t)).filter((r) => parseUnit(r[n]) && !dashes(t, r));
+		const none = rows.filter((r) => !t.cols.some((f, i) => f.startsWith('m:') && parseAmount(r[i])));
+		if (none.length * 4 <= rows.length) out.push(...none.map((r) => parseUnit(r[n])!.number));
+	}
+	return [...new Set(out)];
+}
+
 const lastDay = (month: string) => new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5)), 0)).toISOString().slice(0, 10);
 const euro = (c: Cents) => c / 100;
 
@@ -442,7 +517,9 @@ export function translate(tables: Table[], o: MigrationOptions): Translated {
 		['Сума за фонда на месец', o.fund.amount ? euro(o.fund.amount) : null],
 		['Фондът се събира', o.fund.method === 'off' ? null : o.fund.separate ? 'Отделно' : 'Включен във вноската'],
 		['Събрано във фонда в началото', o.fund.opening ? euro(o.fund.opening) : null],
-		['Кои имоти плащат фонда', o.fund.method !== 'off' && many && !o.extrasFund ? living : null]
+		['Кои имоти плащат фонда', o.fund.method !== 'off' && many && !o.extrasFund ? living : null],
+		['Делът на освободен имот', o.shares?.exempt === 'cash' ? 'От касата' : null],
+		['Делът на етаж, който не плаща категория', o.shares?.excluded === 'cash' ? 'От касата' : null]
 	];
 	for (const [f, v] of fields) put('Сграда', undefined, { Поле: f, Стойност: v });
 
@@ -568,6 +645,8 @@ export function translate(tables: Table[], o: MigrationOptions): Translated {
 
 	// ── Имоти, хора, салда ──
 	let morePeople = 0;
+	/** Салдата са от списъка с имотите — не личи към коя дата са. */
+	let fromList = false;
 	const below: string[] = [];
 	for (const t of unitTables) {
 		let last: Unit | null = null;
@@ -603,7 +682,9 @@ export function translate(tables: Table[], o: MigrationOptions): Translated {
 			const owes = amount(get('owes'), t, at, 'Дължи') ?? 0;
 			const ahead = amount(get('ahead'), t, at, 'Платено напред') ?? 0;
 			const bal = amount(get('balance'), t, at, 'Салдо') ?? 0;
-			u.owes += Math.abs(owes) - Math.abs(ahead) + (t.minus === 'owes' ? -bal : bal);
+			const start = Math.abs(owes) - Math.abs(ahead) + (t.minus === 'owes' ? -bal : bal);
+			if (start) fromList = true;
+			u.owes += start;
 		});
 	}
 
@@ -614,6 +695,9 @@ export function translate(tables: Table[], o: MigrationOptions): Translated {
 	const listed = units.size;
 	const added: string[] = [];
 	const dues: Due[] = [];
+	const balances: Balance[] = [];
+	const ghosts = new Set<Unit>();
+	const twice: string[] = [];
 	const paysFrom: Array<{ u: Unit; at: Origin; date: Cell; amount: number; method: Cell; receipt: Cell; note: Cell }> = [];
 	const find = (c: Cell, get: (f: string) => Cell, at: Origin) => {
 		const ref = unitRef(c, at);
@@ -624,7 +708,26 @@ export function translate(tables: Table[], o: MigrationOptions): Translated {
 		return u;
 	};
 	let negative = 0;
+	/** Остатъците до месеците: само те или като сверка на внесената история (RG-46). */
+	const sums = (t: Table, u: Unit, get: (f: string) => Cell, at: Origin) => {
+		const label = (f: string) => GRID_SUM[f][0];
+		const sign = t.minus === 'owes' ? 1 : -1;
+		const now = sign * (amount(get('balance'), t, at, label('balance')) ?? 0) - Math.abs(amount(get('owes'), t, at, label('owes')) ?? 0);
+		const old = o.balancesOnly ? 0 : sign * (amount(get('opening'), t.bgnOpening ? { ...t, bgn: true } : t, at, label('opening')) ?? 0);
+		const start = o.balancesOnly ? now : old;
+		if (start && u.owes) twice.push(u.number);
+		else u.owes -= start;
+		if (!o.balancesOnly && (get('balance') !== null || get('owes') !== null)) balances.push({ entrance: u.entrance, number: u.number, amount: now });
+		const paid = o.balancesOnly ? null : amount(get('paid'), t, at, label('paid'));
+		const month = lastMonth([t]);
+		if (paid && paid > 0 && month) {
+			const end = lastDay(month);
+			paysFrom.push({ u, at, amount: paid, date: { date: end > o.today ? o.today : end }, method: 'В брой', receipt: null, note: `Платено общо за ${month.slice(0, 4)}, пренесено` });
+		} else if (paid && paid < 0) negative++;
+	};
+	const skipped = o.balancesOnly ? tables.filter((t) => t.kind === 'payments') : [];
 	for (const t of tables) {
+		if (skipped.includes(t)) continue;
 		if (t.kind === 'payments') {
 			each(t, 'number', (get, at) => {
 				const sum = amount(get('amount'), t, at, 'Сума');
@@ -647,8 +750,10 @@ export function translate(tables: Table[], o: MigrationOptions): Translated {
 			each(t, 'number', (get, at, row) => {
 				const u = find(get('number'), get, at);
 				if (!u) return;
+				if (dashes(t, row)) return void ghosts.add(u);
 				occupancy(u, get('occupancy'));
-				t.cols.forEach((f, i) => {
+				sums(t, u, get, at);
+				if (!o.balancesOnly) t.cols.forEach((f, i) => {
 					const n = f.startsWith('m:') ? parseAmount(row[i]) : null;
 					if (n) dues.push({ entrance: u.entrance, number: u.number, month: f.slice(2), amount: toEur(n, t.bgn) });
 				});
@@ -657,8 +762,10 @@ export function translate(tables: Table[], o: MigrationOptions): Translated {
 			each(t, 'number', (get, at, row) => {
 				const u = find(get('number'), get, at);
 				if (!u) return;
+				if (dashes(t, row)) return void ghosts.add(u);
 				occupancy(u, get('occupancy'));
-				t.cols.forEach((f, i) => {
+				sums(t, u, get, at);
+				if (!o.balancesOnly) t.cols.forEach((f, i) => {
 					if (!f.startsWith('m:') || isBlank(row[i])) return;
 					const month = f.slice(2);
 					const sum = amount(row[i], t, at, month);
@@ -670,6 +777,12 @@ export function translate(tables: Table[], o: MigrationOptions): Translated {
 			});
 		}
 	}
+	// Ред само с номер и тирета не е имот, ако и другаде няма нищо за него.
+	const gone = [...ghosts].filter((u) => !u.owes && !Object.entries(u.get).some(([f, v]) => !f.startsWith('raw') && !isBlank(v)));
+	for (const [k, u] of units) if (gone.includes(u)) units.delete(k);
+	if (gone.length) notes.push({ level: 'warn', text: `${gone.length === 1 ? `Имот ${gone[0].number} е само номер с тирета и е пропуснат` : `Имоти ${gone.map((u) => u.number).join(', ')} са само номера с тирета и са пропуснати`}.` });
+	if (twice.length) notes.push({ level: 'error', text: `Имоти ${twice.join(', ')} имат остатък в две таблици. Изберете „— пропусни —“ за едната колона.` });
+	if (gone.length) for (const u of gone) if (added.includes(u.number)) added.splice(added.indexOf(u.number), 1);
 	if (added.length) notes.push({ level: 'warn', text: `Имоти от плащанията, които ги няма в списъка: ${added.join(', ')}. Добавени са. Ако номерът е друг, поправете го във файла.` });
 	if (negative) notes.push({ level: 'warn', text: `${negative === 1 ? '1 плащане с минус е пропуснато' : `${negative} плащания с минус са пропуснати`}. Сторнираните плащания не се внасят.` });
 
@@ -712,15 +825,23 @@ export function translate(tables: Table[], o: MigrationOptions): Translated {
 		notes.push({ level: 'warn', text: 'Номерата на разписките се повтарят за различни дни. Плащанията получават нови номера.' });
 	}
 
+	// ── Освободени ──
+	for (const s of (o.exempt?.units ?? '').split(/[,;]/).map((x) => x.trim()).filter(Boolean)) {
+		const ref = parseUnit(s) ?? { number: s };
+		const hit = [...units.values()].filter((u) => fold(u.number) === fold(ref.number) && (!ref.entrance || fold(u.entrance) === fold(ref.entrance)));
+		if (hit.length === 1) put('Освобождавания', undefined, { ...where(hit[0]), 'От какво': 'Всичко', Причина: o.exempt!.reason.trim() || null });
+		else notes.push({ level: 'error', text: hit.length ? `Освободен имот ${s} го има в няколко входа. Пишете го с входа: вх. А ап. ${ref.number}.` : `Освободен имот ${s} го няма в списъка.` });
+	}
+
 	// ── Категории и сметки ──
 	const cats = categoriesIn(tables);
 	for (const c of cats) {
 		const method = o.methods[c] ?? guessMethod(c);
 		const who = many ? (o.payers?.[c] ?? guessPayer(c, method)) : 'all';
-		put('Категории', undefined, { Категория: c, 'Как се дели': METHOD_WORD[method], 'Само за вид': who === 'all' ? null : who === 'garages' ? 'Гараж, Паркомясто' : living });
+		put('Категории', undefined, { Категория: c, 'Как се дели': METHOD_WORD[method], 'Само за вид': who === 'all' ? null : who === 'garages' ? 'Гараж, Паркомясто' : living, 'Без етажи': o.floors?.[c]?.trim() || null });
 	}
 	const catName = (c: Cell) => cats.find((x) => fold(x) === fold(text(c))) ?? text(c);
-	for (const t of tables) {
+	for (const t of o.balancesOnly ? [] : tables) {
 		if (t.kind === 'expenses') {
 			each(t, 'category', (get, at) => {
 				const sum = amount(get('amount'), t, at, 'Сума');
@@ -753,13 +874,14 @@ export function translate(tables: Table[], o: MigrationOptions): Translated {
 	// ── Общата картина ──
 	if (rounded) notes.push({ level: 'warn', text: `${rounded === 1 ? '1 сума имаше' : `${rounded} суми имаха`} повече от два знака след запетаята и ${rounded === 1 ? 'е закръглена' : 'са закръглени'} до цент.` });
 	const history = out.Разходи.length > 1 || paysFrom.length > 0;
-	if (history && out['Начални салда'].length > 1) notes.push({ level: 'warn', text: `Внасяте и салда, и история от ${o.startMonth.split('-').reverse().join('.')}. Салдата трябва да са отпреди този месец, иначе дълговете се броят два пъти.` });
+	if (history && fromList && out['Начални салда'].length > 1) notes.push({ level: 'warn', text: `Внасяте и салда, и история от ${o.startMonth.split('-').reverse().join('.')}. Салдата трябва да са отпреди този месец, иначе дълговете се броят два пъти.` });
 	if (paysFrom.length && out.Разходи.length === 1) notes.push({ level: 'warn', text: 'Има плащания, но няма сметки на входа. Така всички ще изглеждат платили напред.' });
 
 	if (out.Разходи.length > 1 && !paysFrom.length) notes.push({ level: 'warn', text: 'Има сметки, но няма плащания. Така всички ще изглеждат, че дължат. Добавете таблица с платеното или сменете първия месец.' });
 
 	return {
 		dues,
+		balances,
 		sheets: Object.entries(out).map(([name, rows]) => ({ name, rows })),
 		origin: (sheet, row) => (row === undefined ? null : (from.get(`${sheet}|${row}`) ?? null)),
 		notes
@@ -778,9 +900,48 @@ function statusOf(c: Cell | undefined): Cell {
  * Старата таблица може да е с фонда или без него — взема се по-близкото.
  */
 export function compareDues(book: Book, dues: Due[]): { level: 'info' | 'warn'; text: string } | null {
-	if (!dues.length || !book.expenses.length) return null;
+	const now = dueGap(book, dues);
+	if (!now?.off) return now && { level: 'info', text: now.text };
+	// Може би само делът на неплащащите е сметнат другояче (RG-45).
+	const other = SHARE_WAYS.map(([shares, text]) => ({ text, off: dueGap({ ...book, settings: { ...book.settings, shares: { ...SHARES_DEFAULT, ...shares } } }, dues)!.off })).sort((a, b) => a.off - b.off)[0];
+	const hint = other.off * 2 <= now.off ? ` Ако ${other.text}, ${other.off ? `разлика има само при ${other.off}` : 'всичко съвпада'}. Сменете го по-горе и проверете пак.` : '';
+	return { level: 'warn', text: now.text + hint };
+}
+
+const SHARE_WAYS: Array<[Partial<SharesRule>, string]> = [
+	[{}, 'делът на тези, които не плащат, се поема от останалите'],
+	[{ exempt: 'cash' }, 'делът на освободените остава за касата'],
+	[{ excluded: 'cash' }, 'делът на етажите, които не плащат категория, остава за касата'],
+	[{ exempt: 'cash', excluded: 'cash' }, 'делът на освободените и на етажите, които не плащат категория, остава за касата']
+];
+
+const finder = (book: Book) => {
 	const entrance = new Map(book.entrances.map((e) => [e.id, fold(e.name)]));
-	const unitOf = new Map(book.units.map((u) => [`${entrance.get(u.entranceId)}|${fold(u.number)}`, u]));
+	return new Map(book.units.map((u) => [`${entrance.get(u.entranceId)}|${fold(u.number)}`, u]));
+};
+
+/** Сверка на крайните остатъци, когато е внесена цялата история (RG-46). */
+export function compareBalances(book: Book, balances: Balance[], upTo: string | null): { level: 'info' | 'warn'; text: string } | null {
+	if (!balances.length || !upTo || !book.expenses.length) return null;
+	const unitOf = finder(book);
+	const ours = accounts(book, allCharges(book, upTo));
+	const slack = slackFor(book.expenses.length);
+	const rows = balances.flatMap((b) => {
+		const u = unitOf.get(`${fold(b.entrance)}|${fold(b.number)}`);
+		return u ? [{ u, old: Math.round(b.amount * 100), now: ours.get(u.id)!.balance }] : [];
+	});
+	const off = rows.filter((x) => Math.abs(x.old - x.now) > slack);
+	if (!rows.length) return null;
+	if (!off.length) return { level: 'info', text: `Сверка: остатъците съвпадат с вашата таблица за всички ${rows.length} имота (до ${formatEur(slack)} от закръгляне).` };
+	return { level: 'warn', text: `Сверка: остатъкът е различен при ${off.length} от ${rows.length} имота (${off.slice(0, 3).map((x) => `имот ${x.u.number}: при вас ${formatEur(x.old, { sign: true })}, тук ${formatEur(x.now, { sign: true })}`).join('; ')}).` };
+}
+
+/** Всяка сметка се закръгля до цент: толкова цента разлика за n сметки е в реда на нещата. */
+const slackFor = (n: number) => Math.min(n, Math.ceil(n / 2) + 1);
+
+function dueGap(book: Book, dues: Due[]): { off: number; text: string } | null {
+	if (!dues.length || !book.expenses.length) return null;
+	const unitOf = finder(book);
 	const months = [...new Set(dues.map((d) => d.month))].filter((m) => book.expenses.some((e) => e.month === m)).sort();
 	const theirs = new Map<string, Map<string, number>>();
 	for (const d of dues) {
@@ -798,20 +959,20 @@ export function compareDues(book: Book, dues: Due[]): { level: 'info' | 'warn'; 
 			old: [...row.values()].reduce((s, v) => s + v, 0),
 			now: months.reduce((s, m) => s + (ours.get(`${id}|${m}`) ?? 0), 0)
 		}));
-		// До цент на месец разликата е от закръгляне.
-		const off = units.filter((x) => Math.abs(x.old - x.now) > months.length + 0.5);
+		const slack = slackFor(book.expenses.filter((e) => months.includes(e.month)).length);
+		const off = units.filter((x) => Math.abs(x.old - x.now) > slack + 0.5);
 		const badMonths = months.filter((m) => Math.abs([...theirs].reduce((s, [id, row]) => s + (row.get(m) ?? 0) - (ours.get(`${id}|${m}`) ?? 0), 0)) > theirs.size + 0.5);
 		return { units, off, badMonths, gap: units.reduce((s, x) => s + Math.abs(x.old - x.now), 0) };
 	};
 	const [a, b] = [count(false), count(true)];
 	const best = b.gap < a.gap ? b : a;
 	const n = best.units.length;
-	if (!best.off.length) return { level: 'info', text: `Сверка: дяловете съвпадат с вашата таблица за всички ${n} имота и ${months.length} ${months.length === 1 ? 'месец' : 'месеца'}.` };
+	if (!best.off.length) return { off: 0, text: `Сверка: дяловете съвпадат с вашата таблица за всички ${n} имота и ${months.length} ${months.length === 1 ? 'месец' : 'месеца'}.` };
 	const sample = best.off.slice(0, 3).map((x) => `имот ${x.u.number}: при вас ${formatEur(Math.round(x.old))}, тук ${formatEur(x.now)}`).join('; ');
 	const where = best.badMonths.length
 		? ` Общият сбор се различава за ${best.badMonths.slice(0, 4).map(monthLabel).join(', ')}${best.badMonths.length > 4 ? ` и още ${best.badMonths.length - 4}` : ''}: вероятно липсва сметка, въведена е два пъти или е делена на друг брой имоти.`
 		: ' Общите сборове съвпадат, значи правилото за някоя сметка е друго: на имот, на човек, без първия етаж.';
-	return { level: 'warn', text: `Сверка: дяловете се различават от вашата таблица при ${best.off.length} от ${n} имота (${sample}).${where}` };
+	return { off: best.off.length, text: `Сверка: дяловете се различават от вашата таблица при ${best.off.length} от ${n} имота (${sample}).${where}` };
 }
 
 /** Дата, позната на проверките; каквото не се разбира, остава, за да се покаже грешката. */

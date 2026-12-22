@@ -3,6 +3,7 @@ import { summarize } from '../core/ledger.ts';
 import { todayIso } from '../core/months.ts';
 import { apply, check, replay, type Entry, type Op } from '../core/ops.ts';
 import type { Book } from '../core/types.ts';
+import { archive } from './archive.svelte.ts';
 import { attach, detach, extract } from './people.ts';
 import { ConflictError, getBook, requestPersist, saveBook, setCurrentId, type StoredBook } from './db.ts';
 
@@ -22,7 +23,10 @@ class BookStore {
 		if (rec && !rec.people) rec = await saveBook({ ...rec, ...extract(rec.entries) }, rec.rev ?? 0).catch(() => rec);
 		this.rec = rec;
 		this.loading = false;
-		if (this.rec) setCurrentId(this.rec.id);
+		if (this.rec) {
+			setCurrentId(this.rec.id);
+			archive.load(this.rec);
+		}
 		return !!this.rec;
 	}
 
@@ -69,7 +73,9 @@ class BookStore {
 			added.push({ n: ++n, at, text, op });
 		}
 		const name = book?.settings.name ?? this.rec.name;
-		return this.save({ ...this.rec, name, entries: [...this.rec.entries, ...added], people, updatedAt: at });
+		const failed = await this.save({ ...this.rec, name, entries: [...this.rec.entries, ...added], people, updatedAt: at });
+		if (!failed) archive.write(this.rec);
+		return failed;
 	}
 
 	async markBackup() {
@@ -80,7 +86,7 @@ class BookStore {
 	/** Нужно ли е напомняне за архив (EF-12). */
 	needsBackup = $derived.by(() => {
 		const r = this.rec;
-		if (!r || r.entries.length <= 1) return false;
+		if (!r || r.entries.length <= 1 || archive.state === 'on') return false;
 		if (!r.lastBackup) return true;
 		const old = Date.now() - new Date(r.lastBackup).getTime() > 7 * 864e5;
 		return old && (r.backupEntries ?? 0) < r.entries.length;

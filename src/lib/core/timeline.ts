@@ -3,7 +3,7 @@
  * В записа стои последната стойност, а в past — какво е важало преди всяка смяна.
  */
 import { addMonths } from './months.ts';
-import type { Book, Category, FundSettings, Month, Settings, Unit } from './types.ts';
+import type { Book, Category, FundSettings, Month, Settings, SharesSettings, Unit } from './types.ts';
 
 /** was е важало за месеците преди before. */
 export interface Past<T> {
@@ -18,6 +18,10 @@ export const CATEGORY_RULE = ['method', 'onlyKinds', 'onlyUnits', 'exceptFloors'
 export type CategoryRule = Pick<Category, (typeof CATEGORY_RULE)[number]>;
 export const FUND_RULE = ['method', 'amount', 'onlyKinds'] as const;
 export type FundRule = Pick<FundSettings, (typeof FUND_RULE)[number]>;
+export const SHARES_RULE = ['exempt', 'excluded'] as const;
+export type SharesRule = Pick<SharesSettings, (typeof SHARES_RULE)[number]>;
+/** Без избор: останалите имоти поемат дела, както е било преди RG-45. */
+export const SHARES_DEFAULT: SharesSettings = { exempt: 'others', excluded: 'others' };
 
 /** Само изброените полета, и празните — за да не „прозира“ сегашната стойност през старата. */
 function pick<T extends object, K extends keyof T>(from: T, keys: readonly K[]): Pick<T, K> {
@@ -40,6 +44,11 @@ export function categoryAt(category: Category, month: Month): Category {
 
 export function fundAt(settings: Settings, month: Month): FundSettings {
 	return { ...settings.fund, ...pick(valueAt<FundRule>(settings.fund.past, settings.fund, month), FUND_RULE) };
+}
+
+export function sharesAt(settings: Settings, month: Month): SharesRule {
+	const now = settings.shares ?? SHARES_DEFAULT;
+	return pick(valueAt<SharesRule>(now.past, now, month) as SharesSettings, SHARES_RULE);
 }
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -84,6 +93,12 @@ export function changeCategory(category: Category, patch: Partial<CategoryRule>,
 export function changeFund(fund: FundSettings, patch: Partial<FundRule>, from: Month, start: Month): FundSettings {
 	const c = change<FundSettings, (typeof FUND_RULE)[number]>(fund, fund.past, FUND_RULE, from, start, patch);
 	return { ...fund, ...c.now, past: c.past };
+}
+
+export function changeShares(shares: SharesSettings | undefined, patch: Partial<SharesRule>, from: Month, start: Month): SharesSettings {
+	const now = shares ?? SHARES_DEFAULT;
+	const c = change<SharesSettings, (typeof SHARES_RULE)[number]>(now, now.past, SHARES_RULE, from, start, patch);
+	return { ...c.now, past: c.past };
 }
 
 /** Само различните полета между две състояния. */

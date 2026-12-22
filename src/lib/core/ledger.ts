@@ -1,9 +1,9 @@
-import { allocate } from './allocate.ts';
+import { allocate, turnOf } from './allocate.ts';
 import type { Cents } from './money.ts';
 import { lastDayOf, monthOf, monthRange } from './months.ts';
 import { holderOrFirst, holdersOf } from './ops.ts';
-import type { Book, Category, Charge, Expense, Method, Month, OwnerChange, Scope, Unit } from './types.ts';
-import { categoryAt, fundAt, unitAt } from './timeline.ts';
+import { CASH_SHARE, type Book, type Category, type Charge, type Expense, type Method, type Month, type OwnerChange, type Scope, type Unit } from './types.ts';
+import { categoryAt, fundAt, sharesAt, unitAt } from './timeline.ts';
 import { MIN_WAGE } from './wage.ts';
 
 /** Тегло на имот по правило (RG-04). 0 значи, че не участва. */
@@ -28,34 +28,48 @@ function inScope(book: Book, unit: Unit, scope: Scope): boolean {
 	return entrance?.buildingId === scope.id;
 }
 
-/** Имотите, които участват в разхода (RG-03, RG-06), както са били в месеца му (RG-39). */
-export function eligibleUnits(book: Book, expense: Expense, current: Category): Unit[] {
+/** Имот, между който се дели. pays = false: брои се, но делът му остава за касата (RG-45). */
+interface Sharer {
+	unit: Unit;
+	pays: boolean;
+}
+
+/** Имотите, между които се дели разходът (RG-03, RG-06, RG-45), както са били в месеца му (RG-39). */
+function sharers(book: Book, expense: Expense, current: Category): Sharer[] {
 	const category = categoryAt(current, expense.month);
-	return book.units.map((u) => unitAt(u, expense.month)).filter(
-		(u) =>
-			u.participates &&
-			!u.exempt &&
-			inScope(book, u, expense.scope) &&
-			!u.excludedFrom?.includes(category.id) &&
-			!category.exceptFloors?.includes(u.floor) &&
-			(!category.onlyKinds?.length || category.onlyKinds.includes(u.kind)) &&
-			(!category.onlyUnits?.length || category.onlyUnits.includes(u.id))
-	);
+	const to = sharesAt(book.settings, expense.month);
+	const out: Sharer[] = [];
+	for (const unit of book.units.map((u) => unitAt(u, expense.month))) {
+		if (!unit.participates || !inScope(book, unit, expense.scope)) continue;
+		if (category.onlyKinds?.length && !category.onlyKinds.includes(unit.kind)) continue;
+		if (category.onlyUnits?.length && !category.onlyUnits.includes(unit.id)) continue;
+		const excluded = !!unit.excludedFrom?.includes(category.id) || !!category.exceptFloors?.includes(unit.floor);
+		// Не се брои изобщо, ако дела му го поемат останалите.
+		if ((excluded && to.excluded === 'others') || (unit.exempt && to.exempt === 'others')) continue;
+		out.push({ unit, pays: !excluded && !unit.exempt });
+	}
+	return out;
 }
 
 function spread(
 	amount: Cents,
-	units: Unit[],
+	units: Sharer[],
 	weight: (u: Unit) => number,
 	base: Omit<Charge, 'unitId' | 'amount' | 'weight' | 'totalWeight' | 'base'>
 ): Charge[] {
-	const weights = units.map((u) => [u, weight(u)] as const).filter(([, w]) => w > 0);
-	const total = weights.reduce((s, [, w]) => s + w, 0);
-	const shares = allocate(amount, weights.map(([u, w]) => [u.id, w] as const));
-	return weights
-		.map(([u, w]) => ({ ...base, unitId: u.id, amount: shares.get(u.id) ?? 0, weight: w, totalWeight: total, base: amount }))
-		.filter((c) => c.amount !== 0);
+	const weights = units.map((x) => ({ ...x, w: weight(x.unit) })).filter((x) => x.w > 0);
+	// Няма нито един платец: целият разход е за касата и няма какво да се дели (RG-05).
+	if (!weights.some((x) => x.pays)) return [];
+	const total = weights.reduce((s, x) => s + x.w, 0);
+	const shares = allocate(amount, weights.map((x) => [x.unit.id, x.w] as const), turnOf(base.expenseId ?? base.month));
+	const out: Charge[] = weights.filter((x) => x.pays).map((x) => ({ ...base, unitId: x.unit.id, amount: shares.get(x.unit.id) ?? 0, weight: x.w, totalWeight: total, base: amount }));
+	const rest = weights.filter((x) => !x.pays);
+	if (rest.length) out.push({ ...base, unitId: CASH_SHARE, amount: rest.reduce((s, x) => s + (shares.get(x.unit.id) ?? 0), 0), weight: rest.reduce((s, x) => s + x.w, 0), totalWeight: total, base: amount });
+	return out.filter((c) => c.amount !== 0);
 }
+
+/** Каква част от разходите остава за касата заради имотите, които не плащат (RG-45). */
+export const cashShare = (charges: Charge[]): Cents => charges.reduce((s, c) => s + (c.unitId === CASH_SHARE ? c.amount : 0), 0);
 
 /** Минималната работна заплата за годината или последната известна преди нея. */
 export function minWageFor(book: Book, year: number): Cents {
@@ -72,11 +86,14 @@ export function wages(book: Book): Record<string, Cents> {
 /** Законовият минимум за фонда на имот на месец: 1% от МРЗ, закръглен нагоре („не по-малко от“). */
 export const legalMinimum = (wage: Cents): Cents => Math.ceil(wage / 100);
 
-/** Имотите, които плащат фонд „Ремонт“ за месеца. */
-export function fundUnits(book: Book, month: Month): Unit[] {
+function fundScope(book: Book, month: Month): Unit[] {
 	const kinds = fundAt(book.settings, month).onlyKinds;
-	return book.units.map((u) => unitAt(u, month)).filter((u) => u.participates && !u.exempt && (!kinds?.length || kinds.includes(u.kind)));
+	return book.units.map((u) => unitAt(u, month)).filter((u) => u.participates && (!kinds?.length || kinds.includes(u.kind)));
 }
+
+/** Имотите, които плащат фонд „Ремонт“ за месеца. */
+export const fundUnits = (book: Book, month: Month): Unit[] => fundScope(book, month).filter((u) => !u.exempt);
+const exemptFromFund = (book: Book, month: Month): Unit[] => fundScope(book, month).filter((u) => u.exempt);
 
 /** Вноските за фонд „Ремонт“ за месец (RG-07). */
 export function fundCharges(book: Book, month: Month): Charge[] {
@@ -92,7 +109,10 @@ export function fundCharges(book: Book, month: Month): Charge[] {
 		return units.map((u) => ({ ...base, unitId: u.id, amount: perUnit, weight: 1, totalWeight: units.length, base: perUnit * units.length }));
 	}
 	if (method === 'idealParts' && amount > 0) {
-		return spread(amount, units, (u) => weightOf(u, 'idealParts'), base);
+		// Делът на освободените не се събира от другите, ако не те го поемат: фондът получава по-малко.
+		const all: Sharer[] = units.map((unit) => ({ unit, pays: true }));
+		if (sharesAt(book.settings, month).exempt === 'cash') all.push(...exemptFromFund(book, month).map((unit) => ({ unit, pays: false })));
+		return spread(amount, all, (u) => weightOf(u, 'idealParts'), base).filter((c) => c.unitId !== CASH_SHARE);
 	}
 	return [];
 }
@@ -109,7 +129,7 @@ export function chargesForMonth(book: Book, month: Month, withFund = true): Char
 		const cat = categoryAt(current, month);
 		if (cat.method === 'none') continue;
 		out.push(
-			...spread(e.amount, eligibleUnits(book, e, cat), (u) => weightOf(u, cat.method), {
+			...spread(e.amount, sharers(book, e, cat), (u) => weightOf(u, cat.method), {
 				month,
 				source: 'expense',
 				expenseId: e.id,
@@ -490,7 +510,7 @@ export function checks(book: Book, month?: Month, today: Date = new Date()): Iss
 		}
 		if (cat.method === 'none') continue;
 		if (cat.method === 'idealParts' && !book.closures.some((c) => c.month === e.month)) {
-			const all = eligibleUnits(book, e, cat);
+			const all = sharers(book, e, cat).map((x) => x.unit);
 			const none = all.filter((u) => !u.idealPart);
 			if (none.length && none.length < all.length) issues.push({ text: `„${cat.name}“ (${e.month}): имоти ${names(none)} нямат идеални части. Техният дял се плаща от другите.`, missingParts: true });
 		}
@@ -513,6 +533,8 @@ export function summarize(book: Book) {
 		charges,
 		accounts: byUnit,
 		cash: cashOnHand(book),
+		/** Поето от касата тази година (RG-45). */
+		cashShare: cashShare(charges.filter((c) => c.month.startsWith(String(new Date().getFullYear())))),
 		cashByHolder: cashByHolder(book),
 		share: paidShare(book, byUnit),
 		former: formerAccounts(book),

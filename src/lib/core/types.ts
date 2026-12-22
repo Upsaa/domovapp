@@ -1,5 +1,5 @@
 import type { Cents } from './money.ts';
-import type { CategoryRule, FundRule, Past, UnitState } from './timeline.ts';
+import type { CategoryRule, FundRule, Past, SharesRule, UnitState } from './timeline.ts';
 
 /** Месец във вида "2026-12". */
 export type Month = string;
@@ -47,7 +47,7 @@ export interface Unit {
 	occupancy: Occupancy;
 	/** Участва ли в общите разходи и във фонд „Ремонт“. */
 	participates: boolean;
-	/** Освободен от всички вноски (RG-06). */
+	/** Освободен от всички вноски (RG-06). Кой поема дела му — Settings.shares (RG-45). */
 	exempt?: { reason: string };
 	/** Категории, от които имотът е изключен. */
 	excludedFrom?: string[];
@@ -201,6 +201,18 @@ export interface FundSettings {
 	past?: Array<Past<FundRule>>;
 }
 
+/** Кой поема дела на имот, който не плаща: останалите имоти или общите пари в касата. */
+export type ShareTo = 'others' | 'cash';
+
+export interface SharesSettings {
+	/** Делът на освободените имоти. */
+	exempt: ShareTo;
+	/** Делът на имот, който не плаща само дадена категория (етаж без асансьор, изключен имот). */
+	excluded: ShareTo;
+	/** Какво е важало преди всяка промяна „от месец“ (RG-39). */
+	past?: Array<Past<SharesRule>>;
+}
+
 export interface Settings {
 	name: string;
 	address?: string;
@@ -219,10 +231,16 @@ export interface Settings {
 	annual?: AnnualSettings;
 	/** При продажба: сметката остава към имота или се нулира (RG-24). */
 	onSale?: 'keep' | 'reset';
+	/** Кой поема дела на тези, които не плащат (RG-45). Без стойност — останалите. */
+	shares?: SharesSettings;
 }
+
+/** Вместо имот в Charge.unitId: частта от разхода, която остава за касата (RG-45). */
+export const CASH_SHARE = '';
 
 /** Дял на един имот: от разход или вноска за фонда. */
 export interface Charge {
+	/** Имотът или CASH_SHARE. */
 	unitId: string;
 	month: Month;
 	source: 'expense' | 'fund';

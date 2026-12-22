@@ -3,6 +3,7 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
+	import { archive } from '#lib/store/archive.svelte.ts';
 	import { downloadBackup } from '#lib/store/backup.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import { currentId, onOtherTab } from '#lib/store/db.ts';
@@ -59,9 +60,19 @@
 				{/each}
 			</nav>
 		</header>
-		{#if store.needsBackup}
+		{#if archive.state === 'ask'}
 			<div class="notice warn spread bk">
-				<span>Данните са само в този браузър. Изтеглете архив, за да не се загубят при почистване на браузъра.</span>
+				<span>Автоматичният архив чака разрешение за папка „{archive.folderName}“. Браузърът пита пак след всяко затваряне.</span>
+				<button class="btn small" onclick={() => store.rec && archive.resume(store.rec)}>Продължи архива</button>
+			</div>
+		{:else if archive.state === 'error'}
+			<div class="notice err spread bk">
+				<span>{archive.error}</span>
+				<span class="row"><button class="btn small" onclick={() => store.rec && archive.choose(store.rec)}>Избери папка</button><button class="btn small" onclick={backup}>Изтегли архив</button></span>
+			</div>
+		{:else if store.needsBackup}
+			<div class="notice warn spread bk">
+				<span>Данните са само в този браузър. Изтеглете архив, за да не се загубят при почистване на браузъра.{#if archive.supported}{' '}Или <a href={resolve('/app/settings')}>включете автоматичен архив</a>.{/if}</span>
 				<button class="btn small" onclick={backup}>Изтегли архив</button>
 			</div>
 		{/if}

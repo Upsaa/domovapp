@@ -1,18 +1,20 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { parseEur, formatEur } from '#lib/core/money.ts';
-	import { monthLabel, monthOf } from '#lib/core/months.ts';
+	import { addMonths, monthLabel, monthOf } from '#lib/core/months.ts';
+	import type { SharesRule } from '#lib/core/timeline.ts';
 	import type { FundMethod, Method } from '#lib/core/types.ts';
 	import { importBook, type Issue } from '#lib/import/importer.ts';
 	import letter from '#lib/import/letter.txt?raw';
 	import { readFile, readText } from '#lib/import/read.ts';
-	import { bodyStart, categoriesIn, compareDues, fieldsFor, firstMonth, guess, guessMethod, guessPayer, hasExtras, headMonth, isGrid, mapColumns, PAYER, TABLE_KIND, translate, type Payer, type Table, type TableKind, type Translated } from '#lib/import/tables.ts';
+	import { bodyStart, categoriesIn, compareBalances, compareDues, fieldsFor, firstMonth, guess, guessExempt, guessMethod, guessPayer, hasBalances, hasExtras, headMonth, isGrid, lastMonth, mapColumns, PAYER, TABLE_KIND, translate, type Payer, type Table, type TableKind, type Translated } from '#lib/import/tables.ts';
 	import type { Cell, Sheet } from '#lib/import/xlsx.ts';
 	import Brand from '#lib/ui/Brand.svelte';
 	import CopyText from '#lib/ui/CopyText.svelte';
 	import DropZone from '#lib/ui/DropZone.svelte';
 	import ImportReview from '#lib/ui/ImportReview.svelte';
-	import { FUND, METHOD, todayIso } from '#lib/ui/labels.ts';
+	import SharesPicker from '#lib/ui/SharesPicker.svelte';
+	import { FUND, METHOD, parseFloors, todayIso } from '#lib/ui/labels.ts';
 
 	const today = todayIso();
 	let tables = $state.raw<Table[]>([]);
@@ -34,12 +36,24 @@
 	let payers = $state<Record<string, Payer>>({});
 	let extrasFund = $state(false);
 	let perFloor = $state<number | null>(null);
+	/** Само остатъците или и цялата история (RG-46). */
+	let onlyBalances = $state(true);
+	let exempt = $state<string | null>(null);
+	let reason = $state('');
+	let floors = $state<Record<string, string>>({});
+	let shares = $state<SharesRule>({ exempt: 'others', excluded: 'others' });
 	let formErr = $state('');
 
 	const used = $derived(tables.filter((t) => t.kind !== 'skip'));
 	const categories = $derived(categoriesIn(tables));
 	const first = $derived(firstMonth(tables));
-	const month = $derived(start || first || monthOf(today));
+	const last = $derived(lastMonth(used));
+	/** Има крайни остатъци до месеците — тогава старата история не е задължителна. */
+	const balances = $derived(hasBalances(used));
+	const only = $derived(balances && onlyBalances);
+	const month = $derived(start || (only && last ? addMonths(last, 1) : first) || monthOf(today));
+	const freed = $derived(exempt ?? guessExempt(used).join(', '));
+	const anyFloors = $derived(categories.some((c) => floors[c]?.trim()));
 	const extras = $derived(hasExtras(used));
 	const noFloor = $derived(!used.some((t) => t.cols.includes('floor')));
 	const method = (c: string) => methods[c] ?? guessMethod(c);
@@ -104,6 +118,8 @@
 		done = null;
 		const eur = (v: string) => (v.trim() ? parseEur(v.replace('−', '-')) : 0);
 		try {
+			for (const c of categories) if (!parseFloors(floors[c] ?? '')) throw new Error(`„${c}“: етажите се пишат с числа, напр. 1.`);
+			if (freed.trim() && !reason.trim()) throw new Error('Напишете защо имотът е освободен, например „Домоуправител“.');
 			const t = translate(tables, {
 				name,
 				startMonth: month,
@@ -114,6 +130,10 @@
 				payers: $state.snapshot(payers),
 				extrasFund,
 				perFloor: perFloor || undefined,
+				balancesOnly: only,
+				exempt: { units: freed, reason },
+				floors: $state.snapshot(floors),
+				shares: { exempt: shares.exempt, excluded: anyFloors ? shares.excluded : 'others' },
 				today
 			});
 			done = { t, result: importBook(t.sheets, today) };
@@ -129,8 +149,8 @@
 	}
 	/** Липсващи листове от шаблона не значат нищо тук. */
 	const result = $derived(done && { ...done.result, issues: done.result.issues.filter((i) => !/^Листът/.test(i.text)).map((i) => ({ ...i, text: i.text.replace(/ в лист „Обекти“/, ' сред имотите').replace(/ в лист „[^“]+“/, '') })) });
-	const compared = $derived(done?.result.book ? compareDues(done.result.book, done.t.dues) : null);
-	const notes = $derived([...(done?.t.notes ?? []), ...(compared ? [{ ...compared, origin: undefined }] : [])].map((n) => ({ level: n.level, text: n.text, where: n.origin ? `${n.origin.source}${n.origin.row ? `, ред ${n.origin.row}` : ''}` : '' })));
+	const compared = $derived(done?.result.book ? [compareDues(done.result.book, done.t.dues), compareBalances(done.result.book, done.t.balances, last)].filter((x) => x !== null) : []);
+	const notes = $derived([...(done?.t.notes ?? []), ...compared.map((c) => ({ ...c, origin: undefined }))].map((n) => ({ level: n.level, text: n.text, where: n.origin ? `${n.origin.source}${n.origin.row ? `, ред ${n.origin.row}` : ''}` : '' })));
 </script>
 
 <svelte:head><title>Данни от друго приложение — Domovapp</title></svelte:head>
@@ -214,15 +234,18 @@
 							<div class="row opts">
 								<label class="small">Заглавният ред е № <input class="inp n" type="number" min="1" max={t.rows.length} value={t.head + 1} onchange={(e) => set(t.id, { head: Math.min(t.rows.length, Math.max(1, Number(e.currentTarget.value) || 1)) - 1 }, true)} /></label>
 								{#if isGrid(t.kind)}<label class="small">Година, ако не е написана <input class="inp y" type="number" min="2000" max="2100" value={t.year} onchange={(e) => set(t.id, { year: Number(e.currentTarget.value) || t.year }, true)} /></label>{/if}
-								{#if t.cols.some((c) => ['amount', 'owes', 'ahead', 'balance'].includes(c) || c.startsWith('m:'))}
+								{#if t.cols.some((c) => ['amount', 'owes', 'ahead', 'balance', 'opening', 'paid'].includes(c) || c.startsWith('m:'))}
 									<label class="check small"><input type="checkbox" checked={t.bgn} onchange={(e) => set(t.id, { bgn: e.currentTarget.checked })} /> Сумите са в лева</label>
 								{/if}
-								{#if t.cols.includes('balance')}
-									<label class="small">Минус в салдото значи <select class="inp" value={t.minus} onchange={(e) => set(t.id, { minus: e.currentTarget.value as Table['minus'] })}><option value="owes">дължи</option><option value="ahead">платил е напред</option></select></label>
+								{#if t.cols.includes('opening') && !t.bgn}
+									<label class="check small"><input type="checkbox" checked={t.bgnOpening} onchange={(e) => set(t.id, { bgnOpening: e.currentTarget.checked })} /> Само „Остатък отпреди“ е в лева</label>
+								{/if}
+								{#if t.cols.includes('balance') || t.cols.includes('opening')}
+									<label class="small">Минус в {t.kind === 'units' ? 'салдото' : 'остатъка'} значи <select class="inp" value={t.minus} onchange={(e) => set(t.id, { minus: e.currentTarget.value as Table['minus'] })}><option value="owes">дължи</option><option value="ahead">платил е напред</option></select></label>
 								{/if}
 							</div>
 							{#if t.kind === 'gridPay'}<p class="small">Внася се като <strong>платено</strong>. Ако числата са колко се пада на имота, изберете „Начислено по месеци“.</p>
-							{:else if t.kind === 'gridDue'}<p class="small">Не се внася: дяловете Domovapp смята от сметките на входа. После ще ги сравни с тази таблица.</p>{/if}
+							{:else if t.kind === 'gridDue'}<p class="small">Месеците не се внасят: дяловете Domovapp смята от сметките на входа и после ги сравнява с тази таблица.</p>{/if}
 							<div class="tbl-wrap">
 								<table class="tbl prev">
 									<thead>
@@ -255,6 +278,13 @@
 		{#if used.length}
 			<form class="card stack" onsubmit={check} oninput={reset}>
 				<h2>4. Допълнете останалото</h2>
+				{#if balances}
+					<fieldset class="pick">
+						<legend>Какво да се внесе?</legend>
+						<label class="check"><input type="radio" bind:group={onlyBalances} value={true} /> <span><strong>Само остатъците</strong>{last ? ` след ${monthLabel(last)}` : '.'} Препоръчваме го: започвате на чисто, а старата таблица остава за справка.</span></label>
+						<label class="check"><input type="radio" bind:group={onlyBalances} value={false} /> <span><strong>И старата история</strong>{first ? ` от ${monthLabel(first)}` : ''}: сметките, платеното и остатъкът отпреди. Domovapp смята всичко наново и го сравнява с вашите остатъци.</span></label>
+					</fieldset>
+				{/if}
 				<div class="fields">
 					<label class="field">Име на етажната собственост<input bind:value={name} placeholder="бл. 23, вх. А" required /></label>
 					<label class="field">Първи месец в Domovapp<input type="month" bind:value={() => month, (v) => (start = v)} required /></label>
@@ -262,7 +292,7 @@
 					{#if noFloor}<label class="field">Апартаменти на етаж<input type="number" min="1" max="50" bind:value={perFloor} placeholder="по желание" /></label>{/if}
 					{#if noEntrance}<label class="field">Вход, където не е посочен<input bind:value={entrance} /></label>{/if}
 				</div>
-				<p class="muted small">Салдата и касата са към деня преди първия месец.{first ? ` В таблиците най-ранният запис е от ${monthLabel(first)}` : ''}</p>
+				<p class="muted small">{only ? `Пребройте касата към края на ${last ? monthLabel(last) : 'последния месец'} и напишете колко пари има наистина.` : `Салдата и касата са към деня преди първия месец.${first ? ` В таблиците най-ранният запис е от ${monthLabel(first)}.` : ''}`}</p>
 				<div class="fields">
 					<label class="field wide">Фонд „Ремонт“<select bind:value={fundMethod}>{#each Object.entries(FUND) as [k, l] (k)}<option value={k}>{l}</option>{/each}</select></label>
 					{#if fundMethod === 'fixed' || fundMethod === 'idealParts'}<label class="field">{fundMethod === 'fixed' ? 'На имот на месец (€)' : 'Общо на месец (€)'}<input inputmode="decimal" bind:value={fundAmount} required /></label>{/if}
@@ -273,23 +303,31 @@
 					{#if extras}<label class="check small"><input type="checkbox" bind:checked={extrasFund} /> Плащат го и гаражите, паркоместата и мазетата</label>{/if}
 				{/if}
 				{#if categories.length}
-					<h3>Как се делят сметките</h3>
+					<div class="spread"><h3>Как се делят сметките</h3><button type="button" class="btn small" onclick={() => ((methods = Object.fromEntries(categories.map((c) => [c, 'equal']))), reset())}>Всичко по равно на имот</button></div>
 					<div class="tbl-wrap">
 						<table class="tbl rules">
-							<thead><tr><th>Категория</th><th>Как се дели</th>{#if extras}<th>Кой плаща</th>{/if}</tr></thead>
+							<thead><tr><th>Категория</th><th>Как се дели</th>{#if extras}<th>Кой плаща</th>{/if}<th>Етажи, които не плащат</th></tr></thead>
 							<tbody>
 								{#each categories as c (c)}
 									<tr>
 										<td>{c}</td>
 										<td><select class="inp" aria-label="Как се дели {c}" bind:value={() => method(c), (v) => (methods[c] = v)}>{#each Object.entries(METHOD) as [k, l] (k)}<option value={k}>{l}</option>{/each}</select></td>
 										{#if extras}<td><select class="inp" aria-label="Кой плаща {c}" bind:value={() => payers[c] ?? guessPayer(c, method(c)), (v) => (payers[c] = v)}>{#each Object.entries(PAYER) as [k, l] (k)}<option value={k}>{l}</option>{/each}</select></td>{/if}
+										<td><input class="inp fl" placeholder="напр. 1" aria-label="Етажи, които не плащат {c}" bind:value={() => floors[c] ?? '', (v) => (floors[c] = v)} /></td>
 									</tr>
 								{/each}
 							</tbody>
 						</table>
 					</div>
-					<p class="muted small">Дяловете се смятат наново по тези правила. Ако старото приложение е делило иначе, числата ще се различават. Кой етаж не плаща дадена категория се избира после в „Сметки“.</p>
+					<p class="muted small">{only ? 'Тези правила важат за новите сметки.' : 'Дяловете се смятат наново по тези правила. Ако досега сте делили иначе, числата ще се различават.'}{noFloor && !perFloor ? ' За етажите попълнете и „Апартаменти на етаж“.' : ''}</p>
 				{/if}
+				<h3>Имоти, които не плащат</h3>
+				<div class="fields">
+					<label class="field">Освободени имоти<input bind:value={() => freed, (v) => (exempt = v)} placeholder="напр. 29" /></label>
+					{#if freed.trim()}<label class="field">Причина<input bind:value={reason} placeholder="Домоуправител" /></label>{/if}
+				</div>
+				{#if exempt === null && freed}<p class="muted small">Предложен е, защото в таблицата няма нищо начислено. Изтрийте го, ако плаща.</p>{/if}
+				{#if freed.trim() || anyFloors}<SharesPicker bind:value={shares} floors={anyFloors} />{/if}
 				{#if formErr}<p class="notice err" role="alert">{formErr}</p>{/if}
 				<div><button class="btn primary">Провери данните</button></div>
 			</form>
@@ -298,7 +336,7 @@
 		{#if result}
 			{#key result}<ImportReview {result} step={5} {notes} {where} fix="Поправете го горе или във файла и проверете пак." />{/key}
 			{#if result.ok && !notes.some((n) => n.level === 'error') && result.book}
-				<p class="muted small">Общо дължат в началото: {formatEur(result.book.units.reduce((s, u) => s + (u.opening < 0 ? -u.opening : 0), 0))}. Сравнете го със старото приложение.</p>
+				<p class="muted small">В началото: дължат общо {formatEur(result.book.units.reduce((s, u) => s + Math.max(0, -u.opening), 0))}, платили са напред {formatEur(result.book.units.reduce((s, u) => s + Math.max(0, u.opening), 0))}, в касата {formatEur(result.book.settings.openingCash)}. Сравнете ги със старите си записки.</p>
 			{/if}
 		{/if}
 	</div>
@@ -360,6 +398,25 @@
 	.inp.y {
 		width: 82px;
 		padding: 5px 8px;
+	}
+	.pick {
+		margin: 0;
+		padding: 0;
+		border: 0;
+		display: grid;
+		gap: 8px;
+	}
+	.pick legend {
+		padding: 0;
+		margin-bottom: 8px;
+		font-weight: 600;
+	}
+	.pick .check {
+		align-items: flex-start;
+	}
+	.fl {
+		width: 90px;
+		padding: 6px 8px;
 	}
 	.wide {
 		grid-column: span 2;

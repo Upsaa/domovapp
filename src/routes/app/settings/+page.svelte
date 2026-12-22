@@ -6,14 +6,16 @@
 	import { holdersOf, newId } from '#lib/core/ops.ts';
 	import { monthLabel, monthOf } from '#lib/core/months.ts';
 	import { hasFund, wages } from '#lib/core/ledger.ts';
-	import { changeFund, defaultFrom, diff, firstOpenMonth, FUND_RULE, fundAt } from '#lib/core/timeline.ts';
+	import { changeFund, changeShares, defaultFrom, diff, firstOpenMonth, FUND_RULE, fundAt, SHARES_RULE, sharesAt, type SharesRule } from '#lib/core/timeline.ts';
 	import type { FundMethod, FundSettings, Holder, UnitKind } from '#lib/core/types.ts';
+	import { archive } from '#lib/store/archive.svelte.ts';
 	import { downloadBackup } from '#lib/store/backup.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import { clearCurrentId, deleteBook, isPersisted, requestPersist } from '#lib/store/db.ts';
 	import KindPicker from '#lib/ui/KindPicker.svelte';
+	import SharesPicker from '#lib/ui/SharesPicker.svelte';
 	import Structure from '#lib/ui/Structure.svelte';
-	import { COLLECT, dateBg, eurInput, FUND, fundHistory, kindsIn, MONTH_NAMES } from '#lib/ui/labels.ts';
+	import { COLLECT, dateBg, eurInput, FUND, fundHistory, kindsIn, MONTH_NAMES, sharesHistory, sharesText } from '#lib/ui/labels.ts';
 
 	const book = $derived(store.book!);
 	let name = $state(store.book!.settings.name);
@@ -60,6 +62,22 @@
 			err = res;
 			holders = holdersOf(book.settings).map((h) => ({ ...h }));
 		} else msg = 'Запазено.';
+	}
+
+	// Кой поема дела на тези, които не плащат (RG-45)
+	let sharesFrom = $state(defaultFrom(store.book!, monthOf(new Date())));
+	let shares = $state<SharesRule>(sharesAt(store.book!.settings, defaultFrom(store.book!, monthOf(new Date()))));
+	const anyExcluded = $derived(book.categories.some((c) => c.exceptFloors?.length) || book.units.some((u) => u.excludedFrom?.length));
+	async function saveShares(e: SubmitEvent) {
+		e.preventDefault();
+		err = msg = '';
+		const month = sharesFrom > firstOpenMonth(book) ? sharesFrom : firstOpenMonth(book);
+		const changed = diff(sharesAt(book.settings, month), $state.snapshot(shares), SHARES_RULE);
+		if (!Object.keys(changed).length) return (msg = 'Няма промяна.');
+		const since = month > book.settings.startMonth ? `, от ${monthLabel(month)}` : '';
+		const res = await store.run([{ op: { t: 'settings', settings: { shares: changeShares($state.snapshot(book.settings.shares), changed, month, book.settings.startMonth) } }, text: `Имоти, които не плащат: ${sharesText(shares)}${since}` }]);
+		if (res) err = res;
+		else msg = `Запазено${since}.`;
 	}
 
 	let wageYear = $state(String(new Date().getFullYear()));
@@ -117,6 +135,15 @@
 		await store.markBackup();
 	}
 
+	async function chooseFolder() {
+		if (!store.rec) return;
+		err = msg = '';
+		const res = await archive.choose(store.rec);
+		if (res) err = res;
+		else if (archive.state === 'on') msg = `Автоматичният архив е включен. Файлът е в папка „${archive.folderName}“.`;
+	}
+	const timeBg = (iso: string) => new Date(iso).toLocaleTimeString('bg-BG', { hour: '2-digit', minute: '2-digit' });
+
 	async function persist() {
 		persisted = await requestPersist();
 		if (!persisted) err = 'Браузърът не потвърди постоянно хранилище. Добавете страницата на началния екран или пазете архив редовно.';
@@ -126,6 +153,7 @@
 		if (!store.rec) return;
 		const typed = prompt(`Това изтрива „${book.settings.name}“ от този браузър. Изтеглете архив преди това. За потвърждение напишете ИЗТРИЙ`);
 		if (typed?.trim().toUpperCase() !== 'ИЗТРИЙ') return;
+		await archive.stop(store.rec.id);
 		await deleteBook(store.rec.id);
 		clearCurrentId();
 		goto(resolve('/'));
@@ -141,12 +169,27 @@
 	<section class="card stack">
 		<h2>Архив</h2>
 		<p class="muted">Данните са само в този браузър. Архивът е файл с цялата история. От него всичко се възстановява на това или друго устройство (начален екран, „Отвори архив“). Ако го давате на друг човек, ползвайте архива без имена и телефони.</p>
-		<p class="small">Последен архив: {store.rec?.lastBackup ? dateBg(store.rec.lastBackup) : 'няма'}</p>
+		<p class="small">Последно изтеглен архив: {store.rec?.lastBackup ? dateBg(store.rec.lastBackup) : 'няма'}</p>
 		<div class="row">
 			<button class="btn primary" onclick={backup}>Изтегли архив</button>
 			<button class="btn" onclick={() => store.rec && downloadBackup(store.rec, false)}>Архив без имена и телефони</button>
 			<button class="btn" onclick={persist} disabled={persisted}>{persisted ? 'Постоянното хранилище е включено' : 'Помоли браузъра да пази данните'}</button>
 		</div>
+		<h3>Автоматичен архив в папка</h3>
+		{#if !archive.supported}
+			<p class="muted small">Има го в Chrome и Edge на компютър. Тук изтегляйте архива сами, а Domovapp ще ви напомня.</p>
+		{:else if archive.state === 'off'}
+			<p class="muted small">След всяка промяна Domovapp записва файла за деня в избрана от вас папка. Ако папката е от Google Drive или OneDrive на компютъра, архивът отива и в облака. Във файла има имена и телефони.</p>
+			<div><button class="btn" onclick={chooseFolder}>Избери папка</button></div>
+		{:else}
+			<p class="small">{archive.state === 'on' ? '✓ Включен' : archive.state === 'ask' ? '! Чака разрешение' : '! Не работи'}: папка „{archive.folderName}“{archive.lastAt ? `, последен запис ${dateBg(archive.lastAt)} в ${timeBg(archive.lastAt)}` : ''}.</p>
+			<div class="row">
+				{#if archive.state === 'ask'}<button class="btn primary" onclick={() => store.rec && archive.resume(store.rec)}>Продължи архива</button>{/if}
+				<button class="btn" onclick={chooseFolder}>Смени папката</button>
+				<button class="btn" onclick={() => store.rec && archive.stop(store.rec.id)}>Спри</button>
+			</div>
+			<p class="muted small">За всеки ден остава по един файл. Старите не се трият сами.</p>
+		{/if}
 	</section>
 
 	<form class="card stack" onsubmit={saveSettings}>
@@ -175,6 +218,15 @@
 			<p class="muted small">Тази сума е част от парите в касата при старта.</p>
 		{/if}
 		{#if locked}<p class="muted small">Началните суми са заключени, защото има приключен месец.</p>{/if}
+		<div><button class="btn primary">Запази</button></div>
+	</form>
+
+	<form class="card stack" onsubmit={saveShares}>
+		<h2>Имоти, които не плащат</h2>
+		<SharesPicker bind:value={shares} floors={anyExcluded} />
+		{#if sharesFrom !== book.settings.startMonth || book.settings.startMonth < monthOf(new Date())}<label class="field narrow">Важи от<input type="month" bind:value={sharesFrom} min={firstOpenMonth(book)} /></label>{/if}
+		{#if book.settings.shares?.past?.length}<ul class="small muted">{#each sharesHistory(book.settings) as h (h)}<li>{h}</li>{/each}</ul>{/if}
+		<p class="muted small">Самото освобождаване се отбелязва в „Имоти“, а етажите, които не плащат категория — в „Сметки“.</p>
 		<div><button class="btn primary">Запази</button></div>
 	</form>
 

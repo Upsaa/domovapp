@@ -6,10 +6,12 @@
 	import { newId } from '#lib/core/ops.ts';
 	import { legalMinimum } from '#lib/core/ledger.ts';
 	import { DEFAULT_CATEGORIES, lawful, LIVING_KINDS, MIN_WAGE, setupOps, toEntries, type BuildingInput } from '#lib/core/setup.ts';
+	import type { SharesRule } from '#lib/core/timeline.ts';
 	import type { Category, FundMethod, Method, Settings, UnitKind } from '#lib/core/types.ts';
 	import { createBook } from '#lib/store/book.svelte.ts';
 	import Brand from '#lib/ui/Brand.svelte';
 	import KindPicker from '#lib/ui/KindPicker.svelte';
+	import SharesPicker from '#lib/ui/SharesPicker.svelte';
 	import { COLLECT, FUND, METHOD, MONTH_NAMES, parseFloors } from '#lib/ui/labels.ts';
 
 	const EXTRA: Array<[UnitKind, string]> = [['garage', 'Гаражи'], ['parking', 'Паркоместа'], ['storage', 'Мазета'], ['shop', 'Магазини']];
@@ -39,6 +41,8 @@
 	let byLaw = $state(true);
 	let decision = $state('');
 	let rules = $state<Rule[]>(DEFAULT_CATEGORIES.map((c) => ({ name: c.name, method: c.method, kinds: c.method === 'idealParts' ? undefined : LIVING_KINDS, floors: '' })));
+	let shares = $state<SharesRule>({ exempt: 'others', excluded: 'others' });
+	const anyFloors = $derived(!byLaw && rules.some((r) => r.floors.trim()));
 	let collect = $state<'included' | 'separate'>('included');
 	let fundOpening = $state('');
 	let fundKinds = $state<UnitKind[] | undefined>(LIVING_KINDS);
@@ -105,7 +109,8 @@
 				holders,
 				openingHolder: cashier && openingAtCashier ? 'k' : undefined,
 				annual,
-				onSale
+				onSale,
+				shares: { exempt: shares.exempt, excluded: anyFloors ? shares.excluded : 'others' }
 			},
 			buildings: $state.snapshot(buildings),
 			categories
@@ -206,6 +211,9 @@
 				<label class="field">Решение на общото събрание (по желание)<input bind:value={decision} placeholder="№ 3 от 12.01.2027" /></label>
 				<p class="muted small">Друг начин на делене иска решение на общото събрание (чл. 51, ал. 9). Пример: токът на асансьора е по равно на имот, без етаж 1.</p>
 			{/if}
+			<h3>Имоти, които не плащат</h3>
+			<p class="muted small">Освободен е например домоуправителят, ако не взема възнаграждение. Кой имот е освободен, се отбелязва после в „Имоти“.</p>
+			<SharesPicker bind:value={shares} floors={anyFloors} />
 		</section>
 
 		<section class="card stack">

@@ -6,6 +6,7 @@ import { replay } from '../core/ops.ts';
 import { unitAt } from '../core/timeline.ts';
 import { DEFAULT_CATEGORIES, toEntries } from '../core/setup.ts';
 import { COLUMNS, FIELDS, importBook, type ImportResult } from './importer.ts';
+import { CASH_SHARE } from '../core/types.ts';
 import { readXlsx, type Cell, type Sheet } from './xlsx.ts';
 
 const file = (n: string) => readXlsx(new Uint8Array(readFileSync(`static/shablon/${n}`)));
@@ -95,7 +96,9 @@ describe('попълненият пример', () => {
 		expect(by('Ток гаражи').map((c) => c.unitId).sort()).toEqual([unit('А', 'Г1').id, unit('А', 'Г2').id].sort());
 		expect(by('Поддръжка на асансьора')).toHaveLength(6);
 		// Първият етаж не плаща тока на асансьора: 12 апартамента − 4 на етаж 1 − освободеният.
-		expect(by('Ток асансьор')).toHaveLength(7);
+		expect(by('Ток асансьор').filter((c) => c.unitId)).toHaveLength(7);
+		// В примера делът на освободения остава за касата, а на първия етаж се поема от останалите.
+		expect(by('Ток асансьор').find((c) => c.unitId === CASH_SHARE)).toMatchObject({ weight: 1, totalWeight: 8 });
 		expect(unit('А', 'Г1').owner).toBe(unit('А', '5').owner);
 		expect(unit('А', 'Г1').owner).toBeTruthy();
 		expect(nov.some((c) => c.unitId === unit('Б', '6').id)).toBe(false);
@@ -111,6 +114,12 @@ describe('попълненият пример', () => {
 });
 
 describe('проверки при импорт (RG-27…RG-31)', () => {
+	it('чете кой поема дела на тези, които не плащат; без отговор — останалите (RG-45)', () => {
+		expect(book().book!.settings.shares).toEqual({ exempt: 'others', excluded: 'others' });
+		const r = book({}, { 'Делът на освободен имот': 'От касата', 'Делът на етаж, който не плаща категория': 'от останалите' });
+		expect(r.book!.settings.shares).toEqual({ exempt: 'cash', excluded: 'others' });
+		expect(texts(book({}, { 'Делът на освободен имот': 'може би' }))[0]).toContain('не разбирам');
+	});
 	it('казва листа и реда на грешката', () => {
 		const r = book({ Плащания: [[{ date: '2026-10-05' }, null, null, 1, 10], [{ date: '2026-10-05' }, null, null, 99, 10]] });
 		expect(r.ok).toBe(false);

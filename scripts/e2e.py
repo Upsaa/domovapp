@@ -227,6 +227,65 @@ with sync_playwright() as p:
     ok('А5: началните суми са заключени', a.get_by_label('Пари в касата при старта').is_disabled())
     shot(a, '6-nastroyki')
 
+    # RG-45: делът на тези, които не плащат
+    a.goto(URL + '/app/expenses')
+    a.wait_for_timeout(400)
+    a.locator('input[type=month]').fill('2026-12')
+    a.wait_for_timeout(200)
+    ok('RG-45: месецът показва какво остава за касата', a.get_by_text('Остава за касата:').count() == 1)
+    a.goto(URL + '/app/settings')
+    a.wait_for_timeout(400)
+    form = a.locator('form', has=a.get_by_role('heading', name='Имоти, които не плащат'))
+    ok('RG-45: настройката помни избора от файла', form.get_by_label('остава за касата').first.is_checked() and form.get_by_label('се поема от останалите').nth(1).is_checked())
+    form.get_by_label('Важи от').fill('2027-01')
+    form.get_by_label('остава за касата').nth(1).check()
+    form.get_by_role('button', name='Запази').click()
+    a.wait_for_timeout(300)
+    s = a.evaluate(DB)
+    ok('RG-45: промяната важи от месец', s['last'] == 'Имоти, които не плащат: делът на освободените от касата, на етаж без категория от касата, от януари 2027 г.', s['last'])
+    shot(a, '6-nastroyki-dyal')
+
+    # RG-48: автоматичен архив в папка (вместо истинска папка — частното хранилище на браузъра)
+    FILES = """async () => {
+      const d = await (await navigator.storage.getDirectory()).getDirectoryHandle('Архив', { create: true });
+      const out = {};
+      for await (const [name, h] of d.entries()) out[name] = JSON.parse(await (await h.getFile()).text()).book.entries.length;
+      return out;
+    }"""
+    PICK = "() => { window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('Архив', { create: true }); }"
+    a.evaluate(PICK)
+    a.get_by_role('button', name='Избери папка').click()
+    a.get_by_text('✓ Включен').wait_for()
+    f = a.evaluate(FILES)
+    ok('RG-48: файлът се записва веднага', f == {'domovapp-бл-7-пример-2027-01-05.json': a.evaluate(DB)['entries']}, f)
+    shot(a, '6-arhiv-v-papka')
+    a.goto(URL + '/app/payments')
+    a.wait_for_timeout(500)
+    pay(a, 5, '15')
+    f = a.evaluate(FILES)
+    ok('RG-48: всяка промяна стига до файла, и след ново отваряне', list(f.values()) == [a.evaluate(DB)['entries']], f)
+    ok('RG-48: при работещ архив няма напомняне', a.get_by_text('Данните са само в този браузър').count() == 0)
+    c = ctx.new_page()
+    c.add_init_script("FileSystemHandle.prototype.queryPermission = async () => 'prompt'; FileSystemHandle.prototype.requestPermission = async () => 'granted';")
+    c.goto(URL + '/app/payments')
+    c.get_by_text('чака разрешение').wait_for()
+    before = c.evaluate(FILES)
+    pay(c, 5, '16')
+    ok('RG-48: без разрешение не пише и го казва', c.evaluate(FILES) == before and c.get_by_text('чака разрешение').count() == 1)
+    c.get_by_role('button', name='Продължи архива').click()
+    c.wait_for_timeout(400)
+    ok('RG-48: след разрешение наваксва', list(c.evaluate(FILES).values()) == [c.evaluate(DB)['entries']] and c.get_by_text('чака разрешение').count() == 0, c.evaluate(FILES))
+    c.evaluate("async () => (await navigator.storage.getDirectory()).removeEntry('Архив', { recursive: true })")
+    n = c.evaluate(DB)['pays']
+    pay(c, 5, '17')
+    ok('RG-48: изчезнала папка се казва, а плащането е записано', c.get_by_text('вече я няма').count() == 1 and c.evaluate(DB)['pays'] == n + 1)
+    c.close()
+    a.goto(URL + '/app/settings')
+    a.wait_for_timeout(500)
+    a.get_by_role('button', name='Спри').click()
+    a.wait_for_timeout(200)
+    ok('RG-48: спира се от настройките', a.get_by_role('button', name='Избери папка').count() == 1)
+
     # Съветник
     a.goto(URL + '/new')
     a.wait_for_timeout(300)
@@ -236,12 +295,15 @@ with sync_playwright() as p:
     a.get_by_label('Гаражи').fill('2')
     a.get_by_label('Както са решили собствениците').check()
     a.get_by_label('Етажи, които не плащат Ток асансьор').fill('1')
+    a.get_by_label('остава за касата').first.check()
+    a.get_by_label('остава за касата').nth(1).check()
     a.get_by_label('Законовият минимум').check()
     a.get_by_label('Събира се отделно').check()
     shot(a, '7-savetnik')
     a.get_by_role('button', name='Създай (10 имота)').click()
     a.wait_for_url('**/app/units')
     st = a.evaluate(DB)['settings']
+    ok('съветник: делът на неплащащите е за касата', st['shares'] == {'exempt': 'cash', 'excluded': 'cash'}, st)
     ok('съветник: фондът е отделен и гаражите не го плащат', st['fund']['collect'] == 'separate' and 'garage' not in st['fund']['onlyKinds'], st)
     a.goto(URL + '/app/payments')
     a.wait_for_timeout(400)
@@ -282,6 +344,33 @@ with sync_playwright() as p:
     a.wait_for_timeout(300)
     s = a.evaluate(DB)
     ok('RG-43: внасянето от чужди таблици създава книга', s['settings']['name'] == 'Пренесен вход' and s['settings']['startMonth'] == '2026-12' and len(s['people']) == 3, s)
+
+    # RG-46: само остатъците от таблица по месеци
+    a.goto(URL + '/import/other')
+    a.locator('input[type=file]').set_input_files([
+        {'name': 'razhodi.csv', 'mimeType': 'text/csv', 'buffer': 'Разход;Ноември;Декември\nТок асансьор;4;8\n'.encode()},
+        {'name': 'smetki na apartament.csv', 'mimeType': 'text/csv', 'buffer': 'Ап. №;Статус;Ноември;Декември;2026г.;Предишни Години;Платено 2026;Оставащи\n1;Обитаван;1,00;2,00;3,00;-19,56;5,00;-8,00\n2;Обитаван;1,00;2,00;3,00;19,56;;7,00\n3;Обитаван;1,00;2,00;3,00;0;3,00;0\n4;Обитаван;;;0;3,91;;2,00\n5;-;-;-;-;-;-;-\n'.encode()}])
+    a.locator('.t .spread select').nth(1).select_option('gridDue')
+    a.wait_for_timeout(200)
+    a.get_by_label('Година, ако не е написана').nth(0).fill('2026')
+    a.get_by_label('Година, ако не е написана').nth(1).fill('2026')
+    a.get_by_label('Година, ако не е написана').nth(1).press('Tab')
+    a.wait_for_timeout(200)
+    ok('RG-46: предлага само остатъците, следващия месец и освободения', a.get_by_label('Само остатъците').is_checked() and a.get_by_label('Първи месец в Domovapp').input_value() == '2027-01' and a.get_by_label('Освободени имоти').input_value() == '4', [a.get_by_label('Първи месец в Domovapp').input_value(), a.get_by_label('Освободени имоти').input_value()])
+    a.get_by_label('Име на етажната собственост').fill('От остатъци')
+    a.get_by_label('Пари в касата преди него (€)').fill('50')
+    a.get_by_label('Причина', exact=True).fill('Домоуправител')
+    a.get_by_role('button', name='Всичко по равно на имот').click()
+    a.get_by_label('Етажи, които не плащат Ток асансьор').fill('1')
+    a.get_by_label('остава за касата').first.check()
+    a.get_by_role('button', name='Провери данните').click()
+    a.wait_for_timeout(300)
+    shot(a, '10-ostatatsi')
+    a.get_by_role('button', name='Внеси 4 имота').click()
+    a.wait_for_url('**/app')
+    a.wait_for_timeout(300)
+    s = a.evaluate(DB)
+    ok('RG-46: влизат остатъците, без старите сметки', s['settings']['startMonth'] == '2027-01' and s['settings']['shares']['exempt'] == 'cash' and '"opening":-800' in s['raw'] and s['pays'] == 0, s)
 
     a.set_viewport_size({'width': 380, 'height': 800})
     for r in ('/import', '/import/other', '/import/excel', '/app/units', '/new', '/app', '/app/payments', '/app/settings', '/app/expenses'):

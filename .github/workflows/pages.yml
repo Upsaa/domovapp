@@ -29,8 +29,9 @@ jobs:
       - run: npm run check
       - run: npm run build
         env:
-          # Със собствен домейн (променлива DOMAIN в Settings → Variables) сайтът е в корена.
-          BASE_PATH: ${{ !vars.DOMAIN && format('/{0}', github.event.repository.name) || '' }}
+          # В корена е при собствен домейн (променлива DOMAIN в Settings → Variables)
+          # и в репо като domovapp.github.io. Иначе е под името на репото.
+          BASE_PATH: ${{ !(vars.DOMAIN || endsWith(github.event.repository.name, '.github.io')) && format('/{0}', github.event.repository.name) || '' }}
       - if: github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v4
         with:
