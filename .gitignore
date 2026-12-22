@@ -28,3 +28,7 @@ vite.config.ts.timestamp-*
 *.xlsx
 *.xls
 *.ods
+
+# Само шаблонът и измисленият пример от scripts/make-template.py
+!/static/shablon/domovapp-shablon-v0.2.xlsx
+!/static/shablon/domovapp-primer-v0.2.xlsx
