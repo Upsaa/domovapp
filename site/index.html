@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="bg">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Domovapp се премести</title>
+<link rel="canonical" href="https://domovapp.github.io/">
+<meta name="theme-color" content="#0E6E73">
+<style>
+body{margin:0;background:#f3f6f6;color:#13212b;font:16px/1.5 system-ui,sans-serif}
+main{max-width:620px;margin:8vh auto;padding:28px;background:#fff;border:1px solid #e3e9ea;border-radius:22px}
+@media(max-width:660px){main{margin:16px}}
+img{display:block;width:56px;height:56px}
+h1{margin:16px 0 8px;font-size:26px;line-height:1.2}
+ol{padding-left:22px}
+li{margin:12px 0}
+button,a.b{display:inline-block;margin:6px 8px 0 0;padding:10px 18px;border:1px solid #0e6e73;border-radius:999px;background:#0e6e73;color:#fff;font:inherit;font-weight:500;text-decoration:none;cursor:pointer}
+a{color:#0e6e73}
+.muted{color:#5b6b75;font-size:14px}
+</style>
+</head>
+<body>
+<main>
+<img src="/domovapp/logo.svg" alt="">
+<h1>Domovapp се премести</h1>
+<p>Новият адрес е <a href="https://domovapp.github.io/">domovapp.github.io</a>.</p>
+<div id="data" hidden>
+<p><strong>В този браузър има ваши данни от стария адрес.</strong> Те не се пренасят сами. Преместете ги така:</p>
+<ol>
+<li>Изтеглете архива:<br><span id="books"></span></li>
+<li>Отворете новия адрес и изберете „Отвори архив“:<br><a class="b" href="https://domovapp.github.io/">Към новия адрес</a></li>
+</ol>
+<p class="muted">Данните остават и тук, докато не изчистите браузъра. Нищо не се изпраща никъде.</p>
+</div>
+<p id="go"><a class="b" href="https://domovapp.github.io/">Към новия адрес</a></p>
+</main>
+<script>
+const NEW = 'https://domovapp.github.io/';
+/** Книгите от стария адрес; база, която я няма, не се създава. */
+function books() {
+	return new Promise((done) => {
+		const q = indexedDB.open('domovapp');
+		q.onupgradeneeded = () => q.transaction.abort();
+		q.onerror = (e) => { e.preventDefault(); done([]); };
+		q.onsuccess = () => {
+			const db = q.result;
+			if (!db.objectStoreNames.contains('books')) { db.close(); return done([]); }
+			const all = db.transaction('books').objectStore('books').getAll();
+			all.onsuccess = () => { db.close(); done(all.result); };
+			all.onerror = () => { db.close(); done([]); };
+		};
+	});
+}
+function save(b) {
+	const data = { format: 'domovapp', version: 6, exportedAt: new Date().toISOString(), book: { id: b.id, name: b.name, entries: b.entries, people: b.people } };
+	const a = document.createElement('a');
+	a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' }));
+	const name = b.name.replace(/[^\p{L}\p{N} _-]+/gu, '').trim().replace(/\s+/g, '-') || 'vhod';
+	a.download = `domovapp-${name}-prenos.json`;
+	a.click();
+	setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+books().catch(() => []).then((list) => {
+	if (!list.length) {
+		// Няма какво да се губи: право на същата страница на новия адрес.
+		const path = location.pathname.replace(/^\/domovapp\/?/, '');
+		return location.replace(NEW + path + location.search);
+	}
+	document.getElementById('go').hidden = true;
+	document.getElementById('data').hidden = false;
+	for (const b of list) {
+		const x = document.createElement('button');
+		x.textContent = `Изтегли „${b.name}“`;
+		x.onclick = () => save(b);
+		document.getElementById('books').append(x);
+	}
+});
+// Старото приложение работеше и без интернет: маха се, за да не се показва вместо тази страница.
+navigator.serviceWorker?.getRegistrations().then((all) => all.forEach((r) => r.update().catch(() => {})));
+</script>
+</body>
+</html>

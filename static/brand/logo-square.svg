@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Domovapp"><rect width="512" height="512" rx="0" fill="#0E6E73"/><path d="M136 206 L256 138 L376 206" fill="none" stroke="#85CED1" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/><g fill="none" stroke="#FFFFFF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="130" y="252" width="252" height="132" rx="18"/>
-  <path d="M256 246 C226 226 190 222 154 228 L154 360 C190 354 226 358 256 376 Z" fill="#0E6E73"/>
-  <path d="M256 246 C286 226 322 222 358 228 L358 360 C322 354 286 358 256 376 Z" fill="#0E6E73"/>
-  <path d="M154 294 C190 288 226 292 256 310 M358 294 C322 288 286 292 256 310 M256 246 V376"/>
-</g></svg>
