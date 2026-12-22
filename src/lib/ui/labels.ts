@@ -41,3 +41,15 @@ export const todayIso = () => {
 	const d = new Date();
 	return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
+
+/** Имената на месеците: MONTH_NAMES[6] = "юни". */
+export const MONTH_NAMES = ['', 'януари', 'февруари', 'март', 'април', 'май', 'юни', 'юли', 'август', 'септември', 'октомври', 'ноември', 'декември'];
+
+export const ANNUAL_TEXT: Record<'paid' | 'pending' | 'late', string> = {
+	paid: 'Годишната вноска е внесена',
+	pending: 'Годишната вноска предстои',
+	late: 'Годишната вноска не е внесена'
+};
+
+/** Евро като текст за поле: 7000 → "70,00". */
+export const eurInput = (c: number) => (c ? (c / 100).toLocaleString('bg-BG', { minimumFractionDigits: 2 }) : '');

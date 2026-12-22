@@ -11,8 +11,10 @@
 		/** Показва само този вход. */
 		entrance?: string;
 		onselect?: (unitId: string) => void;
+		/** Имоти с невнесена годишна вноска след срока — оранжева точка (RG-23). */
+		marked?: Set<string>;
 	}
-	let { book, accounts, selected = null, filter = 'all', entrance = 'all', onselect }: Props = $props();
+	let { book, accounts, selected = null, filter = 'all', entrance = 'all', onselect, marked }: Props = $props();
 
 	const blocks = $derived(
 		book.entrances.filter((e) => entrance === 'all' || e.id === entrance).map((e) => {
@@ -42,11 +44,11 @@
 							{#each f.units as u (u.id)}
 								<button
 									class={['win', statusOf(u.id), filter !== 'all' && filter !== statusOf(u.id) && 'dim', selected === u.id && 'sel']}
-									aria-label="Имот {u.number}: {STATUS_TEXT[statusOf(u.id)]}"
+									aria-label="Имот {u.number}: {STATUS_TEXT[statusOf(u.id)]}{marked?.has(u.id) ? ', годишната вноска не е внесена' : ''}"
 									aria-pressed={selected === u.id}
 									onclick={() => onselect?.(u.id)}
 								>
-									<span class="no">{u.number}</span><span class="sg" aria-hidden="true">{STATUS_SIGN[statusOf(u.id)]}</span>
+									<span class="no">{u.number}</span><span class="sg" aria-hidden="true">{STATUS_SIGN[statusOf(u.id)]}</span>{#if marked?.has(u.id)}<span class="dot" aria-hidden="true"></span>{/if}
 								</button>
 							{/each}
 						</div>
@@ -59,6 +61,16 @@
 </div>
 
 <style>
+	.dot {
+		position: absolute;
+		top: 4px;
+		right: 4px;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: var(--accent);
+		box-shadow: 0 0 0 2px #fff;
+	}
 	.facades {
 		display: flex;
 		flex-wrap: wrap;
@@ -115,6 +127,7 @@
 		padding: 0 8px;
 		cursor: pointer;
 		transition: opacity 0.2s;
+		position: relative;
 	}
 	.win .no {
 		font-weight: 600;

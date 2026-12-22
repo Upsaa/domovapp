@@ -1,11 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import { allocate } from './allocate.ts';
-import { accounts, allCharges, cashOnHand, chargesForMonth, checks, fundBalance, summarize, weightOf } from './ledger.ts';
+import {
+	accounts,
+	allCharges,
+	annualStatus,
+	annualSummary,
+	cashByHolder,
+	cashOnHand,
+	chargesForMonth,
+	checks,
+	formerAccounts,
+	fundBalance,
+	paidShare,
+	summarize,
+	weightOf
+} from './ledger.ts';
 import { formatEur, parseEur } from './money.ts';
 import { monthRange } from './months.ts';
 import { apply, check, nextReceipt, replay, type Op } from './ops.ts';
 import { MIN_WAGE, newUnit, setupOps, toEntries } from './setup.ts';
-import type { Book, Expense, Payment } from './types.ts';
+import type { Book, Expense, OwnerChange, Payment, Transfer } from './types.ts';
 import { demoBook } from '../sample/demo.ts';
 
 const sum = (m: Map<unknown, number>) => [...m.values()].reduce((s, v) => s + v, 0);
@@ -183,6 +197,195 @@ describe('приключване (RG-15, RG-16)', () => {
 		const x = apply(b, { t: 'put', c: 'payments', r: p });
 		expect(check(x, { t: 'del', c: 'payments', id: 'p1' })).toContain('сторнира');
 		expect(check(x, { t: 'put', c: 'payments', r: { ...p, amount: 50 } })).toContain('сторнира');
+	});
+});
+
+/** Прилага операция само ако е позволена; иначе гърми с текста на грешката. */
+function run(b: Book, op: Op): Book {
+	const err = check(b, op);
+	if (err) throw new Error(err);
+	return apply(b, op);
+}
+const pay = (b: Book, n: string, amount: number, extra: Partial<Payment> = {}): Payment => ({
+	id: `p${n}-${amount}-${extra.receipt ?? 1}`,
+	unitId: unitId(b, n),
+	date: '2026-12-05',
+	amount,
+	method: 'cash',
+	receipt: 1,
+	...extra
+});
+/** Вход с домоуправител и касиер; началните 100 € са у касиера. */
+function withCashier(): Book {
+	const b = tiny();
+	return run(b, { t: 'settings', settings: { holders: [{ id: 'main', name: 'Домоуправител' }, { id: 'k', name: 'Касиер' }], openingHolder: 'k' } });
+}
+
+describe('кой държи парите (RG-20)', () => {
+	it('парите при всеки се събират в касата', () => {
+		let b = withCashier();
+		b = run(b, { t: 'put', c: 'payments', r: pay(b, '1', 3000, { holder: 'main' }) });
+		b = run(b, { t: 'put', c: 'expenses', r: expense(b, 'Други', 2000, { paid: { from: 'cash', holder: 'k' } }) });
+		const t: Transfer = { id: 't1', date: '2026-12-10', from: 'main', to: 'k', amount: 1000 };
+		b = run(b, { t: 'put', c: 'transfers', r: t });
+		const by = cashByHolder(b);
+		expect(by.get('main')).toBe(2000);
+		expect(by.get('k')).toBe(10000 - 2000 + 1000);
+		expect(sum(by)).toBe(cashOnHand(b));
+		expect(cashOnHand(b)).toBe(10000 + 3000 - 2000);
+	});
+	it('без избран човек парите са у домоуправителя', () => {
+		const b = tiny();
+		expect([...cashByHolder(b).keys()]).toEqual(['main']);
+		expect(cashByHolder(b).get('main')).toBe(10000);
+	});
+	it('предаването е между двама различни души и не се променя', () => {
+		const b = withCashier();
+		const t: Transfer = { id: 't1', date: '2026-12-10', from: 'k', to: 'k', amount: 100 };
+		expect(check(b, { t: 'put', c: 'transfers', r: t })).toContain('различни');
+		expect(check(b, { t: 'put', c: 'transfers', r: { ...t, to: 'x' } })).toContain('Няма такъв');
+		const x = run(b, { t: 'put', c: 'transfers', r: { ...t, to: 'main' } });
+		expect(check(x, { t: 'put', c: 'transfers', r: { ...t, to: 'main', amount: 50 } })).toContain('не се променя');
+		expect(check(x, { t: 'del', c: 'transfers', id: 't1' })).toContain('причина');
+		expect(check(x, { t: 'del', c: 'transfers', id: 't1', reason: 'грешка' })).toBeNull();
+	});
+	it('човек с пари не може да се махне, без пари — може', () => {
+		const b = withCashier();
+		const onlyMain = { t: 'settings', settings: { holders: [{ id: 'main', name: 'Домоуправител' }] } } as Op;
+		expect(check(b, onlyMain)).toContain('Касиер');
+		const c = run(tiny(), { t: 'settings', settings: { holders: [{ id: 'main', name: 'Домоуправител' }, { id: 'k', name: 'Касиер' }] } });
+		expect(check(c, onlyMain)).toBeNull();
+		expect(check(c, { t: 'settings', settings: { holders: [] } })).toContain('поне един');
+	});
+});
+
+describe('плащане за няколко имота (RG-22)', () => {
+	it('една разписка, всеки имот със своята сума', () => {
+		let b = tiny();
+		b = run(b, { t: 'put', c: 'payments', r: pay(b, '1', 3500, { id: 'a' }) });
+		b = run(b, { t: 'put', c: 'payments', r: pay(b, '3', 1500, { id: 'b' }) });
+		const acc = accounts(b);
+		expect(acc.get(unitId(b, '1'))!.paid).toBe(3500);
+		expect(acc.get(unitId(b, '3'))!.paid).toBe(1500);
+		expect(nextReceipt(b)).toBe(2);
+	});
+});
+
+describe('годишна вноска (RG-23)', () => {
+	function withAnnual(): Book {
+		const b = tiny();
+		return run({ ...b, settings: { ...b.settings, startMonth: '2026-01' } }, {
+			t: 'settings',
+			settings: { annual: { occupied: 7000, empty: 3500, dueMonth: 6 } }
+		});
+	}
+	it('обитаван 70 €, необитаван 35 €, освободеният не дължи', () => {
+		const b = withAnnual();
+		const st = (n: string) => annualStatus(b, b.units.find((u) => u.number === n)!, 2026, '2026-03-01');
+		expect(st('1').expected).toBe(7000);
+		expect(st('3').expected).toBe(3500);
+		expect(st('4').state).toBe('none');
+		expect(st('1').due).toBe('2026-06-30');
+	});
+	it('„не се знае“ се брои като обитаван', () => {
+		const b = withAnnual();
+		const u = { ...b.units[0], occupancy: 'unknown' as const };
+		expect(annualStatus(b, u, 2026, '2026-03-01').expected).toBe(7000);
+	});
+	it('до срока „предстои“, след срока „не е внесена“; плащанията през годината я покриват', () => {
+		let b = withAnnual();
+		const u = () => b.units.find((x) => x.number === '1')!;
+		expect(annualStatus(b, u(), 2026, '2026-06-30').state).toBe('pending');
+		expect(annualStatus(b, u(), 2026, '2026-07-01').state).toBe('late');
+		b = run(b, { t: 'put', c: 'payments', r: pay(b, '1', 4000, { id: 'a', date: '2026-02-01' }) });
+		b = run(b, { t: 'put', c: 'payments', r: pay(b, '1', 3000, { id: 'b', date: '2026-05-01', receipt: 2 }) });
+		expect(annualStatus(b, u(), 2026, '2026-07-01')).toMatchObject({ paid: 7000, state: 'paid' });
+		b = apply(b, { t: 'reverse', id: 'b', reason: 'грешка', at: '2026-05-02' });
+		expect(annualStatus(b, u(), 2026, '2026-07-01').state).toBe('late');
+		expect(annualStatus(b, u(), 2027, '2027-01-10').paid).toBe(0);
+	});
+	it('не прави имота червен', () => {
+		const b = withAnnual();
+		expect(accounts(b).get(unitId(b, '1'))!.status).toBe('paid');
+	});
+	it('обобщение и начало след срока', () => {
+		const b = withAnnual();
+		const s = annualSummary(b, 2026, '2026-07-01')!;
+		expect(s).toMatchObject({ total: 3, late: 3, paid: 0 });
+		const late = { ...b, settings: { ...b.settings, startMonth: '2026-09' } };
+		expect(annualSummary(late, 2026, '2026-10-01')).toBeNull();
+		expect(annualSummary(tiny(), 2026, '2026-10-01')).toBeNull();
+	});
+});
+
+describe('платили и дължат (RG-25)', () => {
+	it('процент от участващите, без освободените', () => {
+		let b = tiny();
+		b = run(b, { t: 'put', c: 'expenses', r: expense(b, 'Почистване', 1000) });
+		b = run(b, { t: 'put', c: 'payments', r: pay(b, '2', 2000) });
+		const s = paidShare(b, accounts(b));
+		expect(s).toEqual({ paid: 1, owes: 2, total: 3, paidPct: 33 });
+		expect(summarize(b).share.paidPct).toBe(33);
+	});
+});
+
+describe('съсед плати със свои пари (RG-21)', () => {
+	it('връщат му се от касата срещу бележка; старите записи от v0.2 остават в негова полза', () => {
+		let b = tiny();
+		const n = unitId(b, '2');
+		b = run(b, { t: 'put', c: 'expenses', r: expense(b, 'Други', 480, { id: 'r1', doc: '0042', paid: { from: 'cash', refundTo: n } }) });
+		const a1 = accounts(b).get(n)!;
+		expect(a1.paidExpenses).toBe(0);
+		expect(cashOnHand(b)).toBe(10000 - 480);
+		b = run(b, { t: 'put', c: 'expenses', r: expense(b, 'Други', 480, { id: 'r2', paid: { from: 'unit', unitId: n } }) });
+		expect(accounts(b).get(n)!.paidExpenses).toBe(480);
+		expect(cashOnHand(b)).toBe(10000 - 480);
+	});
+});
+
+describe('смяна на собственика (RG-24)', () => {
+	function sold(mode: 'keep' | 'reset'): { b: Book; change: OwnerChange } {
+		let b = tiny();
+		b = run(b, { t: 'put', c: 'expenses', r: expense(b, 'Почистване', 1000) });
+		const n = unitId(b, '2');
+		const balance = accounts(b).get(n)!.balance;
+		const change: OwnerChange = { id: 'o1', unitId: n, date: '2026-12-20', mode, balance };
+		b = run(b, { t: 'put', c: 'ownerChanges', r: change });
+		return { b, change };
+	}
+	it('„остава към имота“: нищо не се мени', () => {
+		const { b, change } = sold('keep');
+		expect(change.balance).toBeLessThan(0);
+		expect(accounts(b).get(change.unitId)!.balance).toBe(change.balance);
+		expect(formerAccounts(b)).toEqual([]);
+	});
+	it('„нулира се“: имотът е на нула, дългът е на бившия собственик', () => {
+		const { b, change } = sold('reset');
+		const a = accounts(b).get(change.unitId)!;
+		expect(a.balance).toBe(0);
+		expect(a.status).toBe('paid');
+		expect(formerAccounts(b)[0].balance).toBe(change.balance);
+	});
+	it('уреждането влиза в касата; после смяната не се трие', () => {
+		const { b, change } = sold('reset');
+		const cash = cashOnHand(b);
+		const x = run(b, { t: 'put', c: 'ownerChanges', r: { ...change, settled: { date: '2026-12-28' } } });
+		expect(cashOnHand(x)).toBe(cash - change.balance);
+		expect(formerAccounts(x)[0].balance).toBe(0);
+		expect(check(x, { t: 'del', c: 'ownerChanges', id: 'o1', reason: 'грешка' })).toContain('уредена');
+		expect(check(x, { t: 'put', c: 'ownerChanges', r: { ...change, settled: { date: '2026-12-29' } } })).toContain('уредена');
+	});
+	it('смяната не се променя, само се урежда или изтрива с причина', () => {
+		const { b, change } = sold('reset');
+		expect(check(b, { t: 'put', c: 'ownerChanges', r: { ...change, balance: 0 } })).toContain('не се променя');
+		expect(check(b, { t: 'del', c: 'ownerChanges', id: 'o1' })).toContain('причина');
+		expect(check(b, { t: 'del', c: 'units', id: change.unitId, reason: 'x' })).toContain('смяна');
+	});
+	it('стара смяна в приключен месец се урежда в отворен месец', () => {
+		const { b, change } = sold('reset');
+		const closed = apply(b, { t: 'close', month: '2026-12', at: '2027-01-01', charges: chargesForMonth(b, '2026-12') });
+		expect(check(closed, { t: 'put', c: 'ownerChanges', r: { ...change, settled: { date: '2026-12-30' } } })).toContain('приключен');
+		expect(check(closed, { t: 'put', c: 'ownerChanges', r: { ...change, settled: { date: '2027-01-05' } } })).toBeNull();
 	});
 });
 

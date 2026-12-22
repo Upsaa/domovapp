@@ -5,10 +5,10 @@
 	import { isMonth, monthOf } from '#lib/core/months.ts';
 	import { newId } from '#lib/core/ops.ts';
 	import { MIN_WAGE, setupOps, toEntries, type BuildingInput } from '#lib/core/setup.ts';
-	import type { FundMethod } from '#lib/core/types.ts';
+	import type { FundMethod, Settings } from '#lib/core/types.ts';
 	import { createBook } from '#lib/store/book.svelte.ts';
 	import Brand from '#lib/ui/Brand.svelte';
-	import { FUND } from '#lib/ui/labels.ts';
+	import { FUND, MONTH_NAMES } from '#lib/ui/labels.ts';
 
 	let name = $state('');
 	let address = $state('');
@@ -17,6 +17,13 @@
 	let openingCash = $state('0');
 	let fundMethod = $state<FundMethod>('off');
 	let fundAmount = $state('');
+	let cashier = $state(false);
+	let openingAtCashier = $state(false);
+	let annualOn = $state(false);
+	let annualOccupied = $state('70,00');
+	let annualEmpty = $state('35,00');
+	let dueMonth = $state(6);
+	let onSale = $state<'keep' | 'reset'>('keep');
 	let error = $state('');
 	let saving = $state(false);
 
@@ -42,16 +49,30 @@
 		for (const b of buildings) for (const en of b.entrances) if (en.to < en.from) return (error = `Вход „${en.name}“: последният номер е по-малък от първия.`);
 		let cash = 0;
 		let amount = 0;
+		let annual: Settings['annual'];
 		try {
 			cash = parseEur(openingCash || '0');
 			amount = fundMethod === 'fixed' || fundMethod === 'idealParts' ? parseEur(fundAmount) : 0;
+			if (annualOn) annual = { occupied: parseEur(annualOccupied || '0'), empty: parseEur(annualEmpty || '0'), dueMonth };
 		} catch (err) {
 			return (error = (err as Error).message);
 		}
+		const holders = cashier ? [{ id: 'main', name: 'Домоуправител' }, { id: 'k', name: 'Касиер' }] : undefined;
 		if ((fundMethod === 'fixed' || fundMethod === 'idealParts') && amount <= 0) return (error = 'Въведете сумата за фонд „Ремонт“.');
 		saving = true;
 		const items = setupOps({
-			settings: { name: name.trim(), address: address.trim() || undefined, startMonth, openingCash: cash, fund: { method: fundMethod, amount }, minWage: { ...MIN_WAGE } },
+			settings: {
+				name: name.trim(),
+				address: address.trim() || undefined,
+				startMonth,
+				openingCash: cash,
+				fund: { method: fundMethod, amount },
+				minWage: { ...MIN_WAGE },
+				holders,
+				openingHolder: cashier && openingAtCashier ? 'k' : undefined,
+				annual,
+				onSale
+			},
 			buildings: $state.snapshot(buildings)
 		});
 		await createBook(newId('es'), name.trim(), toEntries(items));
@@ -131,6 +152,34 @@
 			<p class="muted small">Освободените имоти не плащат и фонда.</p>
 		</section>
 
+		<section class="card stack">
+			<h2>5. Пари и вноски</h2>
+			<h3>У кого са парите</h3>
+			<label class="check"><input type="radio" name="holders" value={false} bind:group={cashier} /> У домоуправителя</label>
+			<label class="check"><input type="radio" name="holders" value={true} bind:group={cashier} /> У домоуправителя и у касиер</label>
+			{#if cashier}
+				<label class="check"><input type="checkbox" bind:checked={openingAtCashier} /> Парите при старта са у касиера</label>
+				<p class="muted small">При всяко плащане и разход се отбелязва при кого са парите. Имената се сменят в „Настройки“.</p>
+			{/if}
+
+			<h3>Годишна вноска</h3>
+			<label class="check"><input type="checkbox" bind:checked={annualOn} /> Следим годишна вноска</label>
+			{#if annualOn}
+				<div class="fields">
+					<label class="field">Обитаван имот (€)<input inputmode="decimal" bind:value={annualOccupied} /></label>
+					<label class="field">Необитаван имот (€)<input inputmode="decimal" bind:value={annualEmpty} /></label>
+					<label class="field">Срок: до края на
+						<select bind:value={dueMonth}>{#each MONTH_NAMES.slice(1) as m, i (i)}<option value={i + 1}>{m}</option>{/each}</select>
+					</label>
+				</div>
+				<p class="muted small">Вноската е очаквана сума, не дълг. Всичко внесено през годината се брои към нея. След срока до имотите, които не са я внесли, се появява знак. Червено става само имот с дълг. Освободените не я дължат.</p>
+			{/if}
+
+			<h3>При продажба на имот</h3>
+			<label class="check"><input type="radio" name="sale" value="keep" bind:group={onSale} /> Сметката остава към имота: новият собственик поема дълга или надплатеното</label>
+			<label class="check"><input type="radio" name="sale" value="reset" bind:group={onSale} /> Сметката се нулира: дългът или надплатеното остават на бившия собственик</label>
+		</section>
+
 		{#if error}<p class="notice err">{error}</p>{/if}
 		<div class="row"><button class="btn primary" disabled={saving}>Създай ({total} имота)</button></div>
 	</form>
@@ -146,6 +195,10 @@
 	h2 {
 		margin: 0;
 		font-size: 18px;
+	}
+	h3 {
+		margin: 6px 0 0;
+		font-size: 15px;
 	}
 	.bld {
 		border: 1px solid var(--line);

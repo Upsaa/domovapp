@@ -4,15 +4,29 @@
  * Така историята е пълна (RG-17), а синхронизацията по-късно е проста.
  */
 import { monthOf } from './months.ts';
-import type { Book, Building, Category, Charge, Entrance, Expense, Month, Payment, Settings, Unit } from './types.ts';
+import type {
+	Book,
+	Building,
+	Category,
+	Charge,
+	Entrance,
+	Expense,
+	Holder,
+	Month,
+	OwnerChange,
+	Payment,
+	Settings,
+	Transfer,
+	Unit
+} from './types.ts';
 
-export type Coll = 'buildings' | 'entrances' | 'units' | 'categories' | 'expenses' | 'payments';
+export type Coll = 'buildings' | 'entrances' | 'units' | 'categories' | 'expenses' | 'payments' | 'transfers' | 'ownerChanges';
 type RecordOf<C extends Coll> = Book[C][number];
 
 export type Op =
 	| { t: 'init'; settings: Settings }
 	| { t: 'settings'; settings: Partial<Settings> }
-	| { t: 'put'; c: Coll; r: Building | Entrance | Unit | Category | Expense | Payment }
+	| { t: 'put'; c: Coll; r: Building | Entrance | Unit | Category | Expense | Payment | Transfer | OwnerChange }
 	| { t: 'del'; c: Coll; id: string; reason?: string }
 	| { t: 'reverse'; id: string; reason: string; at: string }
 	| { t: 'close'; month: Month; at: string; charges: Charge[] };
@@ -25,7 +39,20 @@ export interface Entry {
 	op: Op;
 }
 
-export const FORMAT_VERSION = 1;
+/** 2: държатели на парите, предаване, смяна на собственика (v0.3). Чете и 1. */
+export const FORMAT_VERSION = 2;
+
+/** Ако не е избрано друго, парите са у домоуправителя. */
+export const DEFAULT_HOLDER: Holder = { id: 'main', name: 'Домоуправител' };
+
+export function holdersOf(settings: Settings): Holder[] {
+	return settings.holders?.length ? settings.holders : [DEFAULT_HOLDER];
+}
+
+/** Държателят на запис; без посочен — първият. */
+export function holderOrFirst(settings: Settings, id?: string): string {
+	return id ?? holdersOf(settings)[0].id;
+}
 
 export function emptyBook(settings: Settings): Book {
 	return {
@@ -36,6 +63,8 @@ export function emptyBook(settings: Settings): Book {
 		categories: [],
 		expenses: [],
 		payments: [],
+		transfers: [],
+		ownerChanges: [],
 		closures: []
 	};
 }
@@ -48,7 +77,7 @@ export function isClosed(book: Book, month: Month): boolean {
 function monthOfRecord(c: Coll, rec: object): Month | null {
 	const r = rec as { month?: string; date?: string };
 	if (c === 'expenses' && r.month) return r.month;
-	if (c === 'payments' && r.date) return monthOf(r.date);
+	if ((c === 'payments' || c === 'transfers' || c === 'ownerChanges') && r.date) return monthOf(r.date);
 	return null;
 }
 
@@ -61,22 +90,32 @@ export function check(book: Book | null, op: Op): string | null {
 	if (!book) return 'Няма етажна собственост.';
 
 	if (op.t === 'put' || op.t === 'del') {
-		const coll = book[op.c] as Array<{ id: string; month?: string; date?: string }>;
+		const coll = (book[op.c] ?? []) as Array<{ id: string; month?: string; date?: string }>;
 		const existing = coll.find((x) => x.id === (op.t === 'put' ? op.r.id : op.id));
 		if (op.t === 'del' && !existing) return 'Записът не съществува.';
-		for (const rec of [existing, op.t === 'put' ? op.r : undefined]) {
+		// Уреждането на стара смяна на собственика се проверява по датата на уреждането (в checkRecord).
+		const settling = op.t === 'put' && op.c === 'ownerChanges' && existing;
+		for (const rec of settling ? [] : [existing, op.t === 'put' ? op.r : undefined]) {
 			const m = rec ? monthOfRecord(op.c, rec) : null;
 			if (m && isClosed(book, m)) return `Месецът ${m} е приключен и не може да се променя.`;
 			if (m && m < book.settings.startMonth) return `Месецът ${m} е преди началото на воденето.`;
 		}
 		if (op.t === 'del' && op.c === 'payments') return 'Плащане не се изтрива — сторнира се с причина.';
 		if (op.t === 'put' && op.c === 'payments' && existing) return 'Плащане не се променя — сторнира се и се въвежда ново.';
-		if (op.t === 'put' && (op.c === 'expenses' || op.c === 'payments')) {
-			const amount = (op.r as Expense | Payment).amount;
+		if (op.t === 'put' && (op.c === 'expenses' || op.c === 'payments' || op.c === 'transfers')) {
+			const amount = (op.r as Expense | Payment | Transfer).amount;
 			if (!Number.isInteger(amount) || amount <= 0) return 'Сумата трябва да е по-голяма от нула.';
 		}
+		if (op.t === 'put') {
+			const err = checkRecord(book, op.c, op.r, existing);
+			if (err) return err;
+		}
+		if (op.t === 'del' && (op.c === 'transfers' || op.c === 'ownerChanges') && !op.reason) return 'Нужна е причина.';
+		if (op.t === 'del' && op.c === 'ownerChanges' && (existing as OwnerChange).settled)
+			return 'Сметката на бившия собственик е уредена. Смяната не може да се изтрие.';
 		if (op.t === 'del' && op.c === 'units') {
 			if (book.payments.some((p) => p.unitId === op.id)) return 'Имотът има плащания и не може да се изтрие.';
+			if (book.ownerChanges.some((o) => o.unitId === op.id)) return 'Имотът има записана смяна на собственика.';
 			if (book.closures.some((cl) => cl.charges.some((ch) => ch.unitId === op.id)))
 				return 'Имотът участва в приключен месец и не може да се изтрие.';
 		}
@@ -106,9 +145,82 @@ export function check(book: Book | null, op: Op): string | null {
 	}
 	if (op.t === 'settings') {
 		if (op.settings.startMonth && book.closures.length) return 'Началото не се променя след първото приключване.';
+		if (op.settings.holders) {
+			const next = op.settings.holders;
+			if (!next.length) return 'Трябва да има поне един човек, у когото са парите.';
+			if (next.some((h) => !h.name.trim())) return 'Въведете име.';
+			const ids = new Set(next.map((h) => h.id));
+			const used = usedHolders(book);
+			for (const h of holdersOf(book.settings)) {
+				if (!ids.has(h.id) && used.has(h.id)) return `„${h.name}“ има записани пари и не може да се махне.`;
+			}
+		}
+		if (op.settings.openingHolder) {
+			const list = op.settings.holders ?? holdersOf(book.settings);
+			if (!list.some((h) => h.id === op.settings.openingHolder)) return 'Няма такъв човек.';
+		}
+		const a = op.settings.annual;
+		if (a && (a.occupied < 0 || a.empty < 0 || a.dueMonth < 1 || a.dueMonth > 12)) return 'Годишната вноска е въведена грешно.';
 		return null;
 	}
 	return null;
+}
+
+/** Проверки на отделни видове записи (RG-20…RG-24). */
+function checkRecord(book: Book, c: Coll, rec: object, existing: object | undefined): string | null {
+	const holders = new Set(holdersOf(book.settings).map((h) => h.id));
+	const badHolder = (id?: string) => id !== undefined && !holders.has(id);
+	const hasUnit = (id: string) => book.units.some((u) => u.id === id);
+	if (c === 'payments') {
+		const p = rec as Payment;
+		if (!hasUnit(p.unitId)) return 'Няма такъв имот.';
+		if (badHolder(p.holder)) return 'Няма такъв човек, у когото са парите.';
+	}
+	if (c === 'expenses') {
+		const paid = (rec as Expense).paid;
+		if (paid.from !== 'unit' && badHolder(paid.holder)) return 'Няма такъв човек, у когото са парите.';
+		if (paid.from === 'unit' && !hasUnit(paid.unitId)) return 'Няма такъв имот.';
+		if (paid.from === 'cash' && paid.refundTo && !hasUnit(paid.refundTo)) return 'Няма такъв имот.';
+	}
+	if (c === 'transfers') {
+		const t = rec as Transfer;
+		if (badHolder(t.from) || badHolder(t.to)) return 'Няма такъв човек, у когото са парите.';
+		if (t.from === t.to) return 'Изберете двама различни души.';
+		if (existing) return 'Предаването не се променя — изтрийте го с причина и въведете ново.';
+	}
+	if (c === 'ownerChanges') {
+		const o = rec as OwnerChange;
+		if (!hasUnit(o.unitId)) return 'Няма такъв имот.';
+		if (!Number.isInteger(o.balance)) return 'Сумата е невалидна.';
+		if (o.settled && badHolder(o.settled.holder)) return 'Няма такъв човек, у когото са парите.';
+		if (existing) {
+			// Променя се само уреждането на сметката на бившия собственик.
+			const before = existing as OwnerChange;
+			const same = { ...o, settled: undefined, formerName: undefined, note: undefined };
+			const was = { ...before, settled: undefined, formerName: undefined, note: undefined };
+			if (JSON.stringify(same) !== JSON.stringify(was)) return 'Смяната на собственика не се променя — изтрийте я с причина.';
+			if (before.settled) return 'Сметката вече е уредена.';
+			if (o.settled) {
+				const m = monthOf(o.settled.date);
+				if (isClosed(book, m)) return `Месецът ${m} е приключен и не може да се променя.`;
+				if (o.settled.date < o.date) return 'Уреждането не може да е преди смяната.';
+			}
+		}
+		if (o.mode === 'reset' && o.balance === 0 && o.settled) return 'Няма какво да се урежда.';
+	}
+	return null;
+}
+
+/** Държателите, които имат записани пари — тях не може да ги махнем. */
+function usedHolders(book: Book): Set<string> {
+	const first = holdersOf(book.settings)[0].id;
+	const used = new Set<string>();
+	if (book.settings.openingCash) used.add(book.settings.openingHolder ?? first);
+	for (const p of book.payments) used.add(p.holder ?? first);
+	for (const e of book.expenses) if (e.paid.from !== 'unit') used.add(e.paid.holder ?? first);
+	for (const t of book.transfers) used.add(t.from).add(t.to);
+	for (const o of book.ownerChanges) if (o.settled) used.add(o.settled.holder ?? first);
+	return used;
 }
 
 /** Най-ранният неприключен месец преди month (RG-16). */
@@ -130,7 +242,7 @@ export function apply(book: Book | null, op: Op): Book {
 		case 'settings':
 			return { ...book, settings: { ...book.settings, ...op.settings } };
 		case 'put': {
-			const coll = book[op.c] as Array<RecordOf<Coll>>;
+			const coll = (book[op.c] ?? []) as Array<RecordOf<Coll>>;
 			const i = coll.findIndex((x) => x.id === op.r.id);
 			const next = i === -1 ? [...coll, op.r] : coll.map((x, j) => (j === i ? op.r : x));
 			return { ...book, [op.c]: next };
@@ -156,6 +268,8 @@ export function replay(entries: Entry[]): Book | null {
 	for (const e of entries) book = apply(book, e.op);
 	return book;
 }
+
+/** Номер за нова разписка. Плащане за няколко имота ползва един номер за всички редове. */
 
 export function nextReceipt(book: Book): number {
 	return book.payments.reduce((m, p) => Math.max(m, p.receipt), 0) + 1;

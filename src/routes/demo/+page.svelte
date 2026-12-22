@@ -6,6 +6,7 @@
 	import AccountPanel from '#lib/ui/AccountPanel.svelte';
 	import Brand from '#lib/ui/Brand.svelte';
 	import Facade from '#lib/ui/Facade.svelte';
+	import { holdersOf } from '#lib/core/ops.ts';
 	import MonthBars from '#lib/ui/MonthBars.svelte';
 	import StatusChips from '#lib/ui/StatusChips.svelte';
 
@@ -32,6 +33,7 @@
 				<section class="card cash">
 					<p class="label">В касата</p>
 					<p class="big num">{formatEur(s.cash)}</p>
+					<p class="hint">{#each holdersOf(book.settings) as h, i (h.id)}{i ? ' · ' : ''}{h.name}: {formatEur(s.cashByHolder.get(h.id) ?? 0)}{/each}</p>
 					<p class="hint">Фонд „Ремонт“ (начислен): {formatEur(s.fund)}</p>
 				</section>
 				<section class="card">

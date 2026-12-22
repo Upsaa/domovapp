@@ -3,11 +3,12 @@
 	import { resolve } from '$app/paths';
 	import { onMount } from 'svelte';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
-	import type { FundMethod } from '#lib/core/types.ts';
+	import { holdersOf, newId } from '#lib/core/ops.ts';
+	import type { FundMethod, Holder } from '#lib/core/types.ts';
 	import { downloadBackup } from '#lib/store/backup.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import { clearCurrentId, deleteBook, isPersisted, requestPersist } from '#lib/store/db.ts';
-	import { dateBg, FUND } from '#lib/ui/labels.ts';
+	import { dateBg, eurInput, FUND, MONTH_NAMES } from '#lib/ui/labels.ts';
 
 	const book = $derived(store.book!);
 	let name = $state(store.book!.settings.name);
@@ -15,6 +16,38 @@
 	let openingCash = $state((store.book!.settings.openingCash / 100).toLocaleString('bg-BG', { minimumFractionDigits: 2 }));
 	let fundMethod = $state<FundMethod>(store.book!.settings.fund.method);
 	let fundAmount = $state(store.book!.settings.fund.amount ? (store.book!.settings.fund.amount / 100).toLocaleString('bg-BG', { minimumFractionDigits: 2 }) : '');
+	// Пари и вноски
+	const st0 = store.book!.settings;
+	let holders = $state<Holder[]>(holdersOf(st0).map((h) => ({ ...h })));
+	let openingHolder = $state(st0.openingHolder ?? holdersOf(st0)[0].id);
+	let annualOn = $state(!!st0.annual);
+	let annualOccupied = $state(eurInput(st0.annual?.occupied ?? 7000));
+	let annualEmpty = $state(eurInput(st0.annual?.empty ?? 3500));
+	let dueMonth = $state(st0.annual?.dueMonth ?? 6);
+	let onSale = $state<'keep' | 'reset'>(st0.onSale ?? 'keep');
+
+	async function saveMoney(e: SubmitEvent) {
+		e.preventDefault();
+		err = msg = '';
+		let annual;
+		try {
+			annual = annualOn ? { occupied: parseEur(annualOccupied || '0'), empty: parseEur(annualEmpty || '0'), dueMonth } : undefined;
+		} catch (x) {
+			return (err = (x as Error).message);
+		}
+		const list = holders.map((h) => ({ id: h.id, name: h.name.trim() }));
+		const res = await store.run([
+			{
+				op: { t: 'settings', settings: { holders: list, openingHolder: list.some((h) => h.id === openingHolder) ? openingHolder : list[0]?.id, annual, onSale } },
+				text: `Пари и вноски: ${list.map((h) => h.name).join(', ')}; ${annual ? `годишна вноска ${formatEur(annual.occupied)} / ${formatEur(annual.empty)} до края на ${MONTH_NAMES[annual.dueMonth]}` : 'без годишна вноска'}; при продажба сметката ${onSale === 'keep' ? 'остава към имота' : 'се нулира'}`
+			}
+		]);
+		if (res) {
+			err = res;
+			holders = holdersOf(book.settings).map((h) => ({ ...h }));
+		} else msg = 'Запазено.';
+	}
+
 	let wageYear = $state(String(new Date().getFullYear()));
 	let wage = $state('');
 	let persisted = $state(false);
@@ -108,6 +141,40 @@
 		{#if fundMethod === 'fixed' || fundMethod === 'idealParts'}
 			<label class="field narrow">{fundMethod === 'fixed' ? 'Сума на имот на месец (€)' : 'Обща сума на месец (€)'}<input inputmode="decimal" bind:value={fundAmount} /></label>
 		{/if}
+		<div><button class="btn primary">Запази</button></div>
+	</form>
+
+	<form class="card stack" onsubmit={saveMoney}>
+		<h2>Пари и вноски</h2>
+		<h3>У кого са парите</h3>
+		{#each holders as h, i (h.id)}
+			<div class="row">
+				<input class="inp" bind:value={h.name} aria-label="Име" required />
+				{#if i > 0}<button type="button" class="btn small" onclick={() => holders.splice(i, 1)}>Махни</button>{/if}
+			</div>
+		{/each}
+		<div><button type="button" class="btn small" onclick={() => holders.push({ id: newId('h'), name: holders.length === 1 ? 'Касиер' : '' })}>+ Още човек (касиер)</button></div>
+		{#if holders.length > 1}
+			<label class="field narrow">Парите при старта са у
+				<select bind:value={openingHolder}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select>
+			</label>
+		{/if}
+		<p class="muted small">Човек, при когото има записани пари, не може да се махне. Първо предайте парите в „Плащания“.</p>
+
+		<h3>Годишна вноска</h3>
+		<label class="check"><input type="checkbox" bind:checked={annualOn} /> Следим годишна вноска</label>
+		{#if annualOn}
+			<div class="fields">
+				<label class="field">Обитаван имот (€)<input inputmode="decimal" bind:value={annualOccupied} /></label>
+				<label class="field">Необитаван имот (€)<input inputmode="decimal" bind:value={annualEmpty} /></label>
+				<label class="field">Срок: до края на<select bind:value={dueMonth}>{#each MONTH_NAMES.slice(1) as m, i (i)}<option value={i + 1}>{m}</option>{/each}</select></label>
+			</div>
+			<p class="muted small">Всичко, внесено през годината, се брои към вноската. „Не се знае“ се брои като обитаван.</p>
+		{/if}
+
+		<h3>При продажба на имот</h3>
+		<label class="check"><input type="radio" name="sale" value="keep" bind:group={onSale} /> Сметката остава към имота</label>
+		<label class="check"><input type="radio" name="sale" value="reset" bind:group={onSale} /> Сметката се нулира, остатъкът е на бившия собственик</label>
 		<div><button class="btn primary">Запази</button></div>
 	</form>
 

@@ -1,9 +1,9 @@
 <script lang="ts">
-	import type { Account } from '../core/ledger.ts';
+	import { annualStatus, type Account } from '../core/ledger.ts';
 	import { formatEur } from '../core/money.ts';
 	import { monthLabel } from '../core/months.ts';
 	import type { Book, Charge } from '../core/types.ts';
-	import { dateBg, STATUS_SIGN, STATUS_TEXT } from './labels.ts';
+	import { ANNUAL_TEXT, dateBg, STATUS_SIGN, STATUS_TEXT, todayIso } from './labels.ts';
 
 	interface Props {
 		book: Book;
@@ -14,6 +14,7 @@
 	let { book, account, charges, unitId }: Props = $props();
 
 	const unit = $derived(book.units.find((u) => u.id === unitId)!);
+	const annual = $derived(annualStatus(book, unit, new Date().getFullYear(), todayIso()));
 	const catName = $derived(new Map(book.categories.map((c) => [c.id, c.name])));
 	const fmtW = (w: number) => (Number.isInteger(w) ? String(w) : w.toLocaleString('bg-BG', { maximumFractionDigits: 3 }));
 
@@ -40,12 +41,16 @@
 	</div>
 	<p class={['bal', 'num', account.status]}>{formatEur(account.balance, { sign: true })}</p>
 	{#if unit.exempt}<p class="muted small">{unit.exempt.reason}. Не плаща вноски; делът му се поема от останалите.</p>{/if}
+	{#if annual.state !== 'none'}
+		<p class={['annual', annual.state]}>{ANNUAL_TEXT[annual.state]} ({annual.year}): {formatEur(annual.paid)} от {formatEur(annual.expected)}{annual.state === 'pending' ? `, срок ${dateBg(annual.due)}` : ''}</p>
+	{/if}
 	<dl class="rows">
 		<div><dt>Пренесено при старта</dt><dd class="num">{formatEur(account.opening, { sign: true })}</dd></div>
 		<div><dt>Платено</dt><dd class="num">{formatEur(account.paid, { sign: true })}</dd></div>
 		{#if account.paidExpenses}<div><dt>Платени лично разходи на входа</dt><dd class="num">{formatEur(account.paidExpenses, { sign: true })}</dd></div>{/if}
 		<div><dt>Дял от сметките на входа</dt><dd class="num">{formatEur(-account.charged)}</dd></div>
 		{#if account.fund}<div><dt>Фонд „Ремонт“</dt><dd class="num">{formatEur(-account.fund)}</dd></div>{/if}
+		{#if account.moved}<div><dt>Остава на бивш собственик</dt><dd class="num">{formatEur(account.moved, { sign: true })}</dd></div>{/if}
 	</dl>
 
 	{#each months as [month, m] (month)}
@@ -101,6 +106,24 @@
 	}
 	.bal.exempt {
 		color: var(--muted);
+	}
+	.annual {
+		margin: 4px 0;
+		font-size: 14px;
+		font-weight: 600;
+	}
+	.annual.paid {
+		color: var(--primary);
+	}
+	.annual.pending {
+		color: var(--muted);
+	}
+	.annual.late {
+		color: var(--ink);
+	}
+	.annual.late::before {
+		content: "● ";
+		color: var(--accent);
 	}
 	.rows {
 		margin: 12px 0 4px;

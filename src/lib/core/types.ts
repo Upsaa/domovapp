@@ -73,7 +73,16 @@ export type Scope =
 	| { level: 'building'; id: string }
 	| { level: 'entrance'; id: string };
 
-export type PaidFrom = { from: 'cash' } | { from: 'fund' } | { from: 'unit'; unitId: string };
+/**
+ * Кой е платил сметката (RG-12, RG-21).
+ * holder: при кого са били парите; без него — при първия държател.
+ * refundTo: съсед, платил със свои пари; касата му ги връща срещу касова бележка.
+ * 'unit' (в полза на сметката на съседа) остава само за записи от v0.2.
+ */
+export type PaidFrom =
+	| { from: 'cash'; holder?: string; refundTo?: string }
+	| { from: 'fund'; holder?: string }
+	| { from: 'unit'; unitId: string };
 
 /** Сметка на входа. Записва се към месеца, в който е излязла (RG-02). */
 export interface Expense {
@@ -85,6 +94,8 @@ export interface Expense {
 	/** Само за сведение: „15.11–14.12“. */
 	period?: string;
 	note?: string;
+	/** № на касовата бележка или фактурата. */
+	doc?: string;
 	paid: PaidFrom;
 }
 
@@ -96,9 +107,53 @@ export interface Payment {
 	amount: Cents;
 	method: 'cash' | 'bank';
 	note?: string;
-	/** Пореден номер на разписка (RG-13). */
+	/** Пореден номер на разписка (RG-13). Плащане за няколко имота дели един номер (RG-22). */
 	receipt: number;
+	/** Кой е прибрал парите (RG-20). Без него — първият държател. */
+	holder?: string;
 	reversed?: { reason: string; at: string };
+}
+
+/** Човек, у когото физически са парите на входа: домоуправител, касиер (RG-20). */
+export interface Holder {
+	id: string;
+	name: string;
+}
+
+/** Предаване на пари между държатели, напр. от касиера на домоуправителя (RG-20). */
+export interface Transfer {
+	id: string;
+	date: string;
+	from: string;
+	to: string;
+	amount: Cents;
+	note?: string;
+}
+
+/**
+ * Смяна на собственика (RG-24). При mode 'reset' сметката на имота се нулира,
+ * а balance остава като сметка на бившия собственик.
+ */
+export interface OwnerChange {
+	id: string;
+	unitId: string;
+	date: string;
+	mode: 'keep' | 'reset';
+	/** Сметката на имота към момента на смяната: + надплатено, − дълг. */
+	balance: Cents;
+	/** Как да се казва бившият собственик в списъците (по желание). */
+	formerName?: string;
+	note?: string;
+	/** Сметката на бившия собственик е уредена: той е платил или му е върнато. */
+	settled?: { date: string; holder?: string };
+}
+
+/** Годишна вноска — очаквана сума, по която се следи кой е внесъл (RG-23). */
+export interface AnnualSettings {
+	occupied: Cents;
+	empty: Cents;
+	/** До края на кой месец (1–12). По подразбиране 6 — до 30 юни. */
+	dueMonth: number;
 }
 
 export type FundMethod = 'off' | 'fixed' | 'idealParts' | 'legalMin';
@@ -119,6 +174,14 @@ export interface Settings {
 	fund: FundSettings;
 	/** Минимална работна заплата по години, в центове. */
 	minWage: Record<string, Cents>;
+	/** Кой държи парите. Празно — само „Домоуправител“. */
+	holders?: Holder[];
+	/** У кого е началната наличност. Без него — първият държател. */
+	openingHolder?: string;
+	/** Годишна вноска. Без нея — не се следи. */
+	annual?: AnnualSettings;
+	/** При продажба: сметката остава към имота или се нулира (RG-24). */
+	onSale?: 'keep' | 'reset';
 }
 
 /** Дял на един имот: от разход или вноска за фонда. */
@@ -151,5 +214,7 @@ export interface Book {
 	categories: Category[];
 	expenses: Expense[];
 	payments: Payment[];
+	transfers: Transfer[];
+	ownerChanges: OwnerChange[];
 	closures: Closure[];
 }

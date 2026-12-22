@@ -14,7 +14,13 @@ function build(): Book {
 			startMonth: '2026-10',
 			openingCash: cents(214.6),
 			fund: { method: 'fixed', amount: cents(3) },
-			minWage: MIN_WAGE
+			minWage: MIN_WAGE,
+			holders: [
+				{ id: 'main', name: 'Домоуправител' },
+				{ id: 'k', name: 'Касиер' }
+			],
+			annual: { occupied: cents(70), empty: cents(35), dueMonth: 6 },
+			onSale: 'keep'
 		},
 		buildings: [
 			{
@@ -63,7 +69,7 @@ function build(): Book {
 		);
 	}
 	expenses.push({ id: newId('x'), month: '2026-11', categoryId: cat('Ремонти'), amount: cents(186), scope: { level: 'all' }, paid: { from: 'cash' }, note: 'Нова брава на входната врата на вход А' });
-	expenses.push({ id: newId('x'), month: '2026-12', categoryId: cat('Други'), amount: cents(4.8), scope: { level: 'all' }, paid: { from: 'unit', unitId: b.units[6].id }, note: 'Крушки — купени от съсед' });
+	expenses.push({ id: newId('x'), month: '2026-12', categoryId: cat('Други'), amount: cents(4.8), scope: { level: 'all' }, paid: { from: 'cash', refundTo: b.units[6].id }, doc: '0042', note: 'Крушки — купени от съсед, върнати от касата' });
 	b.expenses = expenses;
 
 	const paid: Record<string, number> = { '1': 40, '2': 60, '3': 30, '4': 70, '6': 35, '7': 60, '8': 25, '10': 60, '11': 50, '13': 45, '14': 50, '15': 30, '17': 55, '18': 70, '20': 40 };
@@ -73,9 +79,11 @@ function build(): Book {
 		date: `2026-12-${String(3 + (i % 20)).padStart(2, '0')}`,
 		amount: cents(eur),
 		method: i % 3 === 0 ? 'bank' : 'cash',
-		receipt: i + 1
+		receipt: i + 1,
+		holder: i % 2 ? 'k' : 'main'
 	}));
 	b.payments = payments;
+	b.transfers = [{ id: newId('t'), date: '2026-12-20', from: 'k', to: 'main', amount: cents(150), note: 'Предадено за ремонта' }];
 	return b;
 }
 

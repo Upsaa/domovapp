@@ -2,7 +2,7 @@
 	import { chargesForMonth, checks } from '#lib/core/ledger.ts';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
 	import { addMonths, monthLabel, monthOf } from '#lib/core/months.ts';
-	import { isClosed, newId } from '#lib/core/ops.ts';
+	import { holderOrFirst, holdersOf, isClosed, newId } from '#lib/core/ops.ts';
 	import type { Category, Expense, Method, Scope, UnitKind } from '#lib/core/types.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import { KIND, METHOD } from '#lib/ui/labels.ts';
@@ -25,8 +25,21 @@
 	let scopeKey = $state('all');
 	let period = $state('');
 	let note = $state('');
-	let paidFrom = $state('cash');
+	let paidFrom = $state<'cash' | 'fund' | 'neighbor'>('cash');
+	let neighbor = $state('');
+	let holder = $state('');
+	let doc = $state('');
 	let err = $state('');
+	const holders = $derived(holdersOf(book.settings));
+	const holderName = (id?: string) => holders.find((h) => h.id === holderOrFirst(book.settings, id))?.name ?? '';
+	const unitNo = (id: string) => book.units.find((u) => u.id === id)?.number ?? '';
+	function paidText(x: Expense): string {
+		const p = x.paid;
+		if (p.from === 'unit') return `Съсед от имот ${unitNo(p.unitId)} (в негова полза)`;
+		const who = holders.length > 1 ? `, ${holderName(p.holder)}` : '';
+		if (p.from === 'fund') return `Фонд „Ремонт“${who}`;
+		return p.refundTo ? `Каса — върнати на съсед от имот ${unitNo(p.refundTo)}${who}` : `Каса${who}`;
+	}
 	let msg = $state('');
 
 	const scopes = $derived([
@@ -48,12 +61,15 @@
 		} catch (x) {
 			return (err = (x as Error).message);
 		}
-		const paid: Expense['paid'] = paidFrom === 'cash' ? { from: 'cash' } : paidFrom === 'fund' ? { from: 'fund' } : { from: 'unit', unitId: paidFrom.slice(2) };
-		const r: Expense = { id: newId('x'), month, categoryId, amount: cents, scope: scopes.find((s) => s.key === scopeKey)!.scope, period: period.trim() || undefined, note: note.trim() || undefined, paid };
-		const res = await store.run([{ op: { t: 'put', c: 'expenses', r }, text: `Сметка ${monthLabel(month)}: ${catName.get(categoryId)} ${formatEur(cents)}` }]);
+		if (paidFrom === 'neighbor' && !neighbor) return (err = 'Изберете кой съсед е платил.');
+		const h = holders.length > 1 ? holder || holders[0].id : undefined;
+		const paid: Expense['paid'] = paidFrom === 'fund' ? { from: 'fund', holder: h } : { from: 'cash', holder: h, refundTo: paidFrom === 'neighbor' ? neighbor : undefined };
+		const r: Expense = { id: newId('x'), month, categoryId, amount: cents, scope: scopes.find((s) => s.key === scopeKey)!.scope, period: period.trim() || undefined, note: note.trim() || undefined, doc: doc.trim() || undefined, paid };
+		const res = await store.run([{ op: { t: 'put', c: 'expenses', r }, text: `Сметка ${monthLabel(month)}: ${catName.get(categoryId)} ${formatEur(cents)} — ${paidText(r)}${r.doc ? `, бележка № ${r.doc}` : ''}` }]);
 		if (res) return (err = res);
-		msg = `Добавено: ${catName.get(categoryId)} ${formatEur(cents)}`;
-		amount = period = note = '';
+		msg = paidFrom === 'neighbor' ? `Добавено. Върнете ${formatEur(cents)} на съседа от имот ${unitNo(neighbor)} от касата.` : `Добавено: ${catName.get(categoryId)} ${formatEur(cents)}`;
+		amount = period = note = doc = '';
+		neighbor = '';
 	}
 
 	async function remove(x: Expense) {
@@ -119,8 +135,8 @@
 								<td>{catName.get(x.categoryId)}</td>
 								<td>{x.period ?? ''}</td>
 								<td>{scopes.length > 1 ? scopeLabel(x.scope) : ''}</td>
-								<td>{x.paid.from === 'cash' ? 'Каса' : x.paid.from === 'fund' ? 'Фонд „Ремонт“' : `Имот ${book.units.find((u) => x.paid.from === 'unit' && u.id === x.paid.unitId)?.number ?? ''}`}</td>
-								<td class="muted">{x.note ?? ''}</td>
+								<td>{paidText(x)}</td>
+								<td class="muted">{[x.doc ? `№ ${x.doc}` : '', x.note ?? ''].filter(Boolean).join(' · ')}</td>
 								<td class="r">{formatEur(x.amount)}</td>
 								<td>{#if !closed}<button class="btn small" onclick={() => remove(x)}>Изтрий</button>{/if}</td>
 							</tr>
@@ -140,15 +156,23 @@
 					<label class="field">Сума (€)<input inputmode="decimal" bind:value={amount} placeholder="7,91" required /></label>
 					<label class="field">За периода (по желание)<input bind:value={period} placeholder="15.11–14.12" /></label>
 					{#if scopes.length > 1}<label class="field">За кого<select bind:value={scopeKey}>{#each scopes as sc (sc.key)}<option value={sc.key}>{sc.label}</option>{/each}</select></label>{/if}
-					<label class="field">Платено от
+					<label class="field">Кой плати?
 						<select bind:value={paidFrom}>
 							<option value="cash">Касата</option>
 							{#if book.settings.fund.method !== 'off'}<option value="fund">Фонд „Ремонт“</option>{/if}
-							<optgroup label="Лично от съсед (в негова полза)">{#each book.units as u (u.id)}<option value="u:{u.id}">Имот {u.number}</option>{/each}</optgroup>
+							<option value="neighbor">Съсед със свои пари</option>
 						</select>
 					</label>
+					{#if paidFrom === 'neighbor'}
+						<label class="field">Съседът от имот
+							<select bind:value={neighbor} required><option value="" disabled>Изберете</option>{#each book.units as u (u.id)}<option value={u.id}>{u.number}{u.contact?.name ? `, ${u.contact.name}` : ''}</option>{/each}</select>
+						</label>
+					{/if}
+					{#if holders.length > 1}<label class="field">{paidFrom === 'neighbor' ? 'Върнал му ги' : 'Платил'}<select bind:value={holder}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>{/if}
+					<label class="field">№ на касовата бележка или фактурата<input bind:value={doc} placeholder="0042" /></label>
 					<label class="field">Бележка<input bind:value={note} /></label>
 				</div>
+				{#if paidFrom === 'neighbor'}<p class="muted small">Съседът дава касовата бележка, касата му връща парите. Разходът се дели между всички като обикновена сметка.</p>{/if}
 				<div><button class="btn primary">Добави сметката</button></div>
 			</form>
 		{/if}

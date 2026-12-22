@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { checks, type Status } from '#lib/core/ledger.ts';
+	import { annualSummary, checks, type Status } from '#lib/core/ledger.ts';
+	import { holdersOf } from '#lib/core/ops.ts';
+	import { dateBg, todayIso } from '#lib/ui/labels.ts';
 	import { formatEur } from '#lib/core/money.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import AccountPanel from '#lib/ui/AccountPanel.svelte';
@@ -15,6 +17,10 @@
 	let selected = $state<string | null>(null);
 	let entrance = $state<string>('all');
 	const sel = $derived(selected && book.units.some((u) => u.id === selected) ? selected : null);
+	const holders = $derived(holdersOf(book.settings));
+	const annual = $derived(annualSummary(book, new Date().getFullYear(), todayIso()));
+	const formerOpen = $derived(s.former.filter((f) => f.balance !== 0));
+	const lateAnnual = $derived(new Set([...(annual?.byUnit ?? new Map()).entries()].filter(([, st]) => st.state === 'late').map(([id]) => id)));
 </script>
 
 <svelte:head><title>Табло — Domovapp</title></svelte:head>
@@ -35,21 +41,45 @@
 				{#each book.entrances as e (e.id)}<button class={['btn', 'small', entrance === e.id && 'primary']} onclick={() => (entrance = e.id)}>{book.buildings.length > 1 ? `${book.buildings.find((b) => b.id === e.buildingId)?.name}, ` : ''}вход {e.name}</button>{/each}
 			</div>
 		{/if}
-		<Facade {book} accounts={s.accounts} {filter} {entrance} selected={sel} onselect={(id) => (selected = id)} />
+		<Facade {book} accounts={s.accounts} {filter} {entrance} selected={sel} onselect={(id) => (selected = id)} marked={lateAnnual} />
+		{#if lateAnnual.size}<p class="small muted legend"><span class="ldot" aria-hidden="true"></span> Годишната вноска не е внесена след срока</p>{/if}
 	</section>
 	<div class="stack">
 		<div class="two">
 			<section class={['card', 'cash', s.cash < 0 && 'neg']}>
 				<p class="label">В касата</p>
 				<p class="big num">{formatEur(s.cash)}</p>
+				{#if holders.length > 1}<p class="hint">{#each holders as h, i (h.id)}{i ? ' · ' : ''}{h.name}: {formatEur(s.cashByHolder.get(h.id) ?? 0)}{/each}</p>{/if}
 				{#if book.settings.fund.method !== 'off'}<p class="hint">Фонд „Ремонт“ (начислен): {formatEur(s.fund)}</p>{/if}
+				{#if s.cash < 0}<p class="hint">На минус е, защото платилите са {s.share.paidPct}% от имотите.</p>{/if}
 			</section>
 			<section class="card">
 				<p class="label muted">Дължат</p>
-				<p class="big num">{s.owingCount} <span class="muted of">от {book.units.length}</span></p>
+				<p class="big num">{s.share.owes} <span class="muted of">от {s.share.total}</span></p>
 				<p class={['num', s.owingCount ? 'due' : 'ok']}>{s.owingCount ? `общо ${formatEur(s.owingTotal)}` : 'Никой не дължи'}</p>
+				{#if s.share.total}
+					<div class="bar" role="img" aria-label="Платили {s.share.paidPct}%, дължат {100 - s.share.paidPct}%"><span style:width="{s.share.paidPct}%"></span></div>
+					<p class="hint muted">Платили {s.share.paid} ({s.share.paidPct}%) · Дължат {s.share.owes} ({100 - s.share.paidPct}%)</p>
+				{/if}
 			</section>
 		</div>
+		{#if annual}
+			<section class="card">
+				<p class="label muted">Годишна вноска {annual.year}, срок {dateBg(annual.due)}</p>
+				<p class="num an"><strong>Внесли {annual.paid} от {annual.total}</strong>{#if annual.late}{' · '}<span class="late">не са внесли {annual.late}</span>{:else if annual.pending}{' · '}<span class="muted">предстоят {annual.pending}</span>{/if}</p>
+			</section>
+		{/if}
+		{#if formerOpen.length}
+			<section class="card stack">
+				<p class="label muted">Бивши собственици с неуредени сметки</p>
+				{#each formerOpen as f (f.change.id)}
+					<a class="spread former" href="{resolve('/app/unit')}?id={f.change.unitId}">
+						<span>Имот {f.unit?.number}{f.change.formerName ? `, ${f.change.formerName}` : ''}</span>
+						<span class={['num', f.balance < 0 ? 'due' : 'ok']}>{f.balance < 0 ? `дължи ${formatEur(-f.balance)}` : `да му се върнат ${formatEur(f.balance)}`}</span>
+					</a>
+				{/each}
+			</section>
+		{/if}
 		{#if sel}
 			<section class="card stack">
 				<AccountPanel {book} account={s.accounts.get(sel)!} charges={s.charges} unitId={sel} />
@@ -125,6 +155,43 @@
 	}
 	.mt {
 		margin-top: 16px;
+	}
+	.bar {
+		height: 8px;
+		margin-top: 10px;
+		border-radius: 4px;
+		background: var(--due-tint);
+		overflow: hidden;
+	}
+	.bar span {
+		display: block;
+		height: 100%;
+		background: var(--primary);
+	}
+	.an {
+		margin: 0;
+	}
+	.late::before {
+		content: '● ';
+		color: var(--accent);
+	}
+	.legend {
+		margin: 0;
+	}
+	.ldot {
+		display: inline-block;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: var(--accent);
+	}
+	.former {
+		color: inherit;
+		text-decoration: none;
+		font-size: 14px;
+	}
+	.due {
+		color: var(--due);
 	}
 	ul {
 		margin: 6px 0 0;

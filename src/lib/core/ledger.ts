@@ -1,7 +1,8 @@
 import { allocate } from './allocate.ts';
 import type { Cents } from './money.ts';
 import { monthOf, monthRange } from './months.ts';
-import type { Book, Category, Charge, Expense, Method, Month, Scope, Unit } from './types.ts';
+import { holderOrFirst, holdersOf } from './ops.ts';
+import type { Book, Category, Charge, Expense, Method, Month, OwnerChange, Scope, Unit } from './types.ts';
 
 /** Тегло на имот по правило (RG-04). 0 значи, че не участва. */
 export function weightOf(unit: Unit, method: Method): number {
@@ -122,6 +123,8 @@ export interface Account {
 	paid: Cents;
 	/** Разходи, платени лично от имота (RG-12). */
 	paidExpenses: Cents;
+	/** Прехвърлено към бивши собственици при нулиране (RG-24): + поет дълг, − поет надплатен остатък. */
+	moved: Cents;
 	balance: Cents;
 	status: Status;
 }
@@ -129,7 +132,7 @@ export interface Account {
 export function accounts(book: Book, charges: Charge[] = allCharges(book)): Map<string, Account> {
 	const out = new Map<string, Account>();
 	for (const u of book.units) {
-		out.set(u.id, { unitId: u.id, opening: u.opening, charged: 0, fund: 0, paid: 0, paidExpenses: 0, balance: 0, status: 'paid' });
+		out.set(u.id, { unitId: u.id, opening: u.opening, charged: 0, fund: 0, paid: 0, paidExpenses: 0, moved: 0, balance: 0, status: 'paid' });
 	}
 	for (const c of charges) {
 		const a = out.get(c.unitId);
@@ -147,19 +150,142 @@ export function accounts(book: Book, charges: Charge[] = allCharges(book)): Map<
 			if (a) a.paidExpenses += e.amount;
 		}
 	}
+	for (const o of book.ownerChanges) {
+		const a = out.get(o.unitId);
+		if (a && o.mode === 'reset') a.moved -= o.balance;
+	}
 	for (const u of book.units) {
 		const a = out.get(u.id)!;
-		a.balance = a.opening + a.paid + a.paidExpenses - a.charged - a.fund;
+		a.balance = a.opening + a.paid + a.paidExpenses - a.charged - a.fund + a.moved;
 		a.status = a.balance < 0 ? 'owes' : u.exempt ? 'exempt' : 'paid';
 	}
 	return out;
 }
 
-/** Каса (RG-10). */
+/** Парите при всеки държател (RG-10, RG-20). Сборът е касата. */
+export function cashByHolder(book: Book): Map<string, Cents> {
+	const st = book.settings;
+	const out = new Map<string, Cents>(holdersOf(st).map((h) => [h.id, 0]));
+	const add = (id: string | undefined, v: Cents) => {
+		const k = holderOrFirst(st, id);
+		out.set(k, (out.get(k) ?? 0) + v);
+	};
+	add(st.openingHolder, st.openingCash);
+	for (const p of book.payments) if (!p.reversed) add(p.holder, p.amount);
+	for (const e of book.expenses) if (e.paid.from !== 'unit') add(e.paid.holder, -e.amount);
+	for (const t of book.transfers) {
+		add(t.from, -t.amount);
+		add(t.to, t.amount);
+	}
+	// Уредена сметка на бивш собственик: той е платил дълга (+) или ние сме му върнали (−).
+	for (const o of book.ownerChanges) if (o.mode === 'reset' && o.settled) add(o.settled.holder, -o.balance);
+	return out;
+}
+
+/** Каса (RG-10): всички пари на входа, у когото и да са. */
 export function cashOnHand(book: Book): Cents {
-	const paid = book.payments.reduce((s, p) => s + (p.reversed ? 0 : p.amount), 0);
-	const spent = book.expenses.reduce((s, e) => s + (e.paid.from === 'unit' ? 0 : e.amount), 0);
-	return book.settings.openingCash + paid - spent;
+	let sum = 0;
+	for (const v of cashByHolder(book).values()) sum += v;
+	return sum;
+}
+
+/** Сметки на бивши собственици (RG-24): + надплатено (дължим му), − дълг. */
+export interface FormerAccount {
+	change: OwnerChange;
+	unit?: Unit;
+	balance: Cents;
+}
+
+export function formerAccounts(book: Book): FormerAccount[] {
+	return book.ownerChanges
+		.filter((o) => o.mode === 'reset' && o.balance !== 0)
+		.map((o) => ({ change: o, unit: book.units.find((u) => u.id === o.unitId), balance: o.settled ? 0 : o.balance }));
+}
+
+/** Последният ден на месеца: "2027-06-30". */
+function lastDay(year: number, month: number): string {
+	const d = new Date(Date.UTC(year, month, 0)).getUTCDate();
+	return `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+export type AnnualState = 'none' | 'paid' | 'pending' | 'late';
+
+export interface AnnualStatus {
+	year: number;
+	/** Очаквана сума; 0 — имотът не дължи годишна вноска. */
+	expected: Cents;
+	/** Внесено през годината: плащания + разходи, платени лично. */
+	paid: Cents;
+	/** Краен срок: "2027-06-30". */
+	due: string;
+	state: AnnualState;
+}
+
+/**
+ * Годишна вноска (RG-23): очаквана сума, не начисление. Не влиза в личната сметка
+ * и не прави имота червен. Следи се дали през годината имотът е внесъл поне толкова.
+ * „Не се знае“ се брои като обитаван.
+ */
+export function annualStatus(book: Book, unit: Unit, year: number, today: string): AnnualStatus {
+	const a = book.settings.annual;
+	const due = lastDay(year, a?.dueMonth ?? 6);
+	const none: AnnualStatus = { year, expected: 0, paid: 0, due, state: 'none' };
+	if (!a || !unit.participates || unit.exempt) return none;
+	if (book.settings.startMonth > due.slice(0, 7)) return none;
+	const expected = unit.occupancy === 'empty' ? a.empty : a.occupied;
+	if (expected <= 0) return none;
+	const y = String(year);
+	let paid = 0;
+	for (const p of book.payments) if (p.unitId === unit.id && !p.reversed && p.date.startsWith(y)) paid += p.amount;
+	for (const e of book.expenses) if (e.paid.from === 'unit' && e.paid.unitId === unit.id && e.month.startsWith(y)) paid += e.amount;
+	const state: AnnualState = paid >= expected ? 'paid' : today > due ? 'late' : 'pending';
+	return { year, expected, paid, due, state };
+}
+
+export interface AnnualSummary {
+	year: number;
+	due: string;
+	/** Имоти, които дължат годишна вноска. */
+	total: number;
+	paid: number;
+	pending: number;
+	late: number;
+	byUnit: Map<string, AnnualStatus>;
+}
+
+export function annualSummary(book: Book, year: number, today: string): AnnualSummary | null {
+	if (!book.settings.annual) return null;
+	const byUnit = new Map<string, AnnualStatus>();
+	const sum: AnnualSummary = { year, due: lastDay(year, book.settings.annual.dueMonth), total: 0, paid: 0, pending: 0, late: 0, byUnit };
+	for (const u of book.units) {
+		const st = annualStatus(book, u, year, today);
+		byUnit.set(u.id, st);
+		if (st.state === 'none') continue;
+		sum.total++;
+		sum[st.state]++;
+	}
+	return sum.total ? sum : null;
+}
+
+/** Колко от участващите имоти са платили и колко дължат (RG-25). Освободените не се броят. */
+export interface PaidShare {
+	paid: number;
+	owes: number;
+	total: number;
+	/** Процент платили, закръглен до цяло. */
+	paidPct: number;
+}
+
+export function paidShare(book: Book, byUnit: Map<string, Account>): PaidShare {
+	let paid = 0;
+	let owes = 0;
+	for (const u of book.units) {
+		if (!u.participates || u.exempt) continue;
+		if (byUnit.get(u.id)?.status === 'owes') owes++;
+		else paid++;
+	}
+	const total = paid + owes;
+	return { paid, owes, total, paidPct: total ? Math.round((paid / total) * 100) : 100 };
 }
 
 /** Фонд „Ремонт“ (RG-11): начислено − платено от фонда. */
@@ -210,6 +336,9 @@ export function summarize(book: Book) {
 		charges,
 		accounts: byUnit,
 		cash: cashOnHand(book),
+		cashByHolder: cashByHolder(book),
+		share: paidShare(book, byUnit),
+		former: formerAccounts(book),
 		fund: fundBalance(book, charges),
 		owingCount: owing.length,
 		owingTotal: owing.reduce((s, a) => s - a.balance, 0),
