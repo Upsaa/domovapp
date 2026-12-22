@@ -58,6 +58,7 @@
 			</p>
 			<div class="row">
 				<a class="btn primary" href={resolve('/new')}>Нова етажна собственост</a>
+				<a class="btn" href={resolve('/import')}>Импорт от Excel</a>
 				<label class="btn">Отвори архив<input type="file" accept=".json,application/json" onchange={pick} hidden /></label>
 			</div>
 		</div>

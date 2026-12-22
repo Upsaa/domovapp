@@ -1,0 +1,730 @@
+/**
+ * Импорт от Excel шаблона (RG-26…RG-31): листове → проверка → операции.
+ * Нищо не се записва тук. Всяка операция минава през check(), както при ръчно въвеждане.
+ */
+import { checks, lastMonth } from '../core/ledger.ts';
+import { formatEur, type Cents } from '../core/money.ts';
+import { isMonth, monthOf } from '../core/months.ts';
+import { apply, check, newId, type Op } from '../core/ops.ts';
+import { DEFAULT_CATEGORIES, MIN_WAGE } from '../core/setup.ts';
+import type { Book, Category, Expense, FundMethod, Method, Occupancy, PaidFrom, Payment, Scope, Settings, Unit, UnitKind } from '../core/types.ts';
+import type { Cell, Sheet } from './xlsx.ts';
+
+export const TEMPLATE_VERSION = '0.2';
+
+/** error — файлът не може да се внесе; warn — провери го; info — за сведение. */
+export type Level = 'error' | 'warn' | 'info';
+
+export interface Issue {
+	level: Level;
+	sheet: string;
+	row?: number;
+	text: string;
+}
+
+export interface ImportResult {
+	issues: Issue[];
+	items: Array<{ op: Op; text: string }>;
+	/** Книгата, каквато би станала. null, ако липсва основното. */
+	book: Book | null;
+	ok: boolean;
+}
+
+const LOOKALIKE: Record<string, string> = { a: 'а', b: 'в', c: 'с', e: 'е', h: 'н', k: 'к', m: 'м', o: 'о', p: 'р', t: 'т', x: 'х', y: 'у' };
+/** Латинско „A“ и кирилско „А“ изглеждат еднакво — за сравнение са едно и също. */
+const fold = (s: string) => s.toLowerCase().replace(/[abcehkmoptxy]/g, (c) => LOOKALIKE[c]);
+/** Ключ за думи: без регистър, пунктуация, скоби и звездички. */
+const key = (s: string) => fold(s.replace(/\([^)]*\)/g, ' ')).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+/** Ключ за имена на категории: скобите са част от името. */
+const nameKey = (s: string) => fold(s).replace(/\s+/g, ' ').trim();
+/** Ключ за номер или име на вход. */
+const idKey = (s: string) => fold(s).replace(/\s+/g, '');
+
+function dictionary<T>(entries: Array<[T, string[]]>): Map<string, T> {
+	return new Map(entries.flatMap(([v, words]) => words.map((w) => [key(w), v] as const)));
+}
+
+const KINDS = dictionary<UnitKind>([
+	['apartment', ['Апартамент', 'Ап.', 'Жилище']],
+	['shop', ['Магазин']],
+	['office', ['Офис']],
+	['studio', ['Ателие']],
+	['garage', ['Гараж']],
+	['parking', ['Паркомясто']],
+	['storage', ['Мазе / склад', 'Мазе', 'Склад', 'Таван']],
+	['other', ['Друго']]
+]);
+const OCCUPANCIES = dictionary<Occupancy>([
+	['occupied', ['Обитаван']],
+	['empty', ['Необитаван', 'Празен']],
+	['unknown', ['Не се знае']]
+]);
+const METHODS = dictionary<Method>([
+	['equal', ['По равно на имот', 'По равно', 'Поравно']],
+	['perResident', ['По брой живущи', 'По живущи']],
+	['idealParts', ['По идеални части']],
+	['none', ['Не се разпределя']]
+]);
+const FUNDS = dictionary<FundMethod>([
+	['off', ['Без фонд']],
+	['fixed', ['Фиксирана сума на имот']],
+	['idealParts', ['Обща сума по идеални части']],
+	['legalMin', ['Законовият минимум']]
+]);
+const HOLDERS = dictionary<'main' | 'k'>([
+	['main', ['Домоуправител']],
+	['k', ['Касиер']]
+]);
+const PAID_BY = dictionary<'cash' | 'fund' | 'neighbour'>([
+	['cash', ['Касата', 'Каса']],
+	['fund', ['Фонд „Ремонт“', 'Фонд']],
+	['neighbour', ['Съсед']]
+]);
+const PAY_METHODS = dictionary<'cash' | 'bank'>([
+	['cash', ['В брой']],
+	['bank', ['По банка', 'Банка', 'Банков превод', 'Превод']]
+]);
+const ON_SALE = dictionary<'keep' | 'reset'>([
+	['keep', ['Остава към имота']],
+	['reset', ['Нулира се']]
+]);
+const YES_NO = dictionary<boolean>([
+	[true, ['Да']],
+	[false, ['Не']]
+]);
+const MONTHS = ['януари', 'февруари', 'март', 'април', 'май', 'юни', 'юли', 'август', 'септември', 'октомври', 'ноември', 'декември'];
+
+/** Колоните на шаблона. Тестът проверява, че файлът в static/ има точно тези. */
+export const COLUMNS = {
+	Сграда: ['Поле', 'Стойност', 'Пояснение'],
+	Входове: ['Сграда', 'Вход'],
+	Обекти: ['Сграда', 'Вход', 'Имот №', 'Вид', 'Етаж', 'Площ (м²)', 'Ид. части (%)', 'Живущи', 'Деца под 6 г.', 'Животни', 'Статус', 'Участва в общите разходи'],
+	Хора: ['Сграда', 'Вход', 'Имот №', 'Име', 'Роля', 'Телефон', 'Имейл', 'Основен контакт'],
+	'Начални салда': ['Сграда', 'Вход', 'Имот №', 'Дължи (€)', 'Платено напред (€)', 'Бележка'],
+	Категории: ['Категория', 'Как се дели', 'Само за вид', 'Само за имоти'],
+	Освобождавания: ['Сграда', 'Вход', 'Имот №', 'От какво', 'Причина', 'От месец', 'До месец'],
+	Разходи: ['Месец', 'Категория', 'Сума (€)', 'Сграда', 'Вход', 'За период', 'Кой плати', 'Имот на съседа', 'При кого са парите', 'Документ №', 'Бележка'],
+	Плащания: ['Дата', 'Сграда', 'Вход', 'Имот №', 'Сума (€)', 'Начин', 'Кой прибра парите', 'Разписка №', 'Бележка'],
+	Информация: ['Вид', 'Име', 'Номер', 'Бележка']
+} as const;
+type SheetName = keyof typeof COLUMNS;
+
+export const FIELDS = [
+	'Версия на шаблона',
+	'Име',
+	'Адрес',
+	'Първи месец',
+	'Пари в касата в началото',
+	'Има касиер',
+	'Парите в началото са у',
+	'Фонд „Ремонт“',
+	'Сума за фонда на месец',
+	'Годишна вноска, обитаван имот',
+	'Годишна вноска, необитаван имот',
+	'Срок за годишната вноска',
+	'При продажба на имот сметката'
+] as const;
+type Field = (typeof FIELDS)[number];
+
+const blank = (c: Cell | undefined) => c === null || c === undefined || (typeof c === 'string' && !c.trim());
+
+function text(c: Cell | undefined): string {
+	if (c === null || c === undefined) return '';
+	if (typeof c === 'string') return c.trim().replace(/\s+/g, ' ');
+	if (typeof c === 'boolean') return c ? 'Да' : 'Не';
+	if (typeof c === 'number') return String(c);
+	if ('date' in c) return c.date.split('-').reverse().join('.');
+	if ('percent' in c) return `${c.percent}%`;
+	return c.error;
+}
+
+const isDate = (iso: string) => {
+	const d = new Date(`${iso}T00:00:00Z`);
+	return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === iso;
+};
+const p2 = (s: string) => s.padStart(2, '0');
+
+function readDate(c: Cell): string | null {
+	let iso = '';
+	if (c && typeof c === 'object' && 'date' in c) iso = c.date;
+	else if (typeof c === 'string') {
+		const s = c.trim().replace(/\s*г\.?$/, '');
+		const a = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ].*)?$/);
+		const b = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+		if (a) iso = `${a[1]}-${p2(a[2])}-${p2(a[3])}`;
+		else if (b) iso = `${b[3]}-${p2(b[2])}-${p2(b[1])}`;
+	}
+	return iso && isDate(iso) ? iso : null;
+}
+
+function readMonth(c: Cell): string | null {
+	const d = readDate(c);
+	if (d) return monthOf(d);
+	if (typeof c !== 'string') return null;
+	const s = c.trim().replace(/\s*г\.?$/, '');
+	const a = s.match(/^(\d{4})[-./](\d{1,2})$/);
+	const b = s.match(/^(\d{1,2})[-./](\d{4})$/);
+	const w = s.toLowerCase().match(/^(\p{L}+)\s+(\d{4})$/u);
+	const m = a ? `${a[1]}-${p2(a[2])}` : b ? `${b[2]}-${p2(b[1])}` : w ? `${w[2]}-${p2(String(MONTHS.indexOf(w[1]) + 1))}` : '';
+	return isMonth(m) ? m : null;
+}
+
+/** Число от клетка: 4.51, "4,51", "1 234,50". */
+function readNumber(c: Cell): number | null {
+	if (typeof c === 'number') return c;
+	if (typeof c !== 'string') return null;
+	const s = c.replace(/\s/g, '').replace(',', '.').replace(/−/g, '-');
+	return /^-?\d+(\.\d+)?$/.test(s) ? Number(s) : null;
+}
+
+interface Row {
+	n: number;
+	/** Стойността в колоната. */
+	get: (col: string) => Cell;
+}
+
+export function importBook(sheets: Sheet[], today: string): ImportResult {
+	const issues: Issue[] = [];
+	const add = (level: Level, sheet: string, row: number | undefined, message: string) => void issues.push({ level, sheet, row, text: message });
+
+	/** Намира заглавния ред и дава редовете под него. */
+	function table(name: SheetName, required = false): Row[] {
+		const sheet = sheets.find((s) => key(s.name) === key(name));
+		if (!sheet) {
+			add(required ? 'error' : 'info', name, undefined, required ? 'Липсва този лист.' : 'Листът липсва и се приема за празен.');
+			return [];
+		}
+		const known = new Map<string, string>(COLUMNS[name].map((c) => [key(c), c]));
+		let head = -1;
+		let best = 0;
+		sheet.rows.slice(0, 10).forEach((r, i) => {
+			const hits = r.filter((c) => typeof c === 'string' && known.has(key(c))).length;
+			if (hits > best) [head, best] = [i, hits];
+		});
+		if (best < 2) {
+			if (sheet.rows.some((r) => r.some((c) => !blank(c)))) add('error', name, undefined, 'Не намирам заглавния ред на таблицата. Не променяйте имената на колоните.');
+			return [];
+		}
+		const at = new Map<string, number>();
+		const unknown: Array<[number, string]> = [];
+		sheet.rows[head].forEach((c, i) => {
+			if (blank(c)) return;
+			const col = known.get(key(text(c)));
+			if (!col) unknown.push([i, text(c)]);
+			else if (at.has(col)) add('error', name, head + 1, `Колоната „${col}“ е повторена.`);
+			else at.set(col, i);
+		});
+		const body = sheet.rows.slice(head + 1).map((cells, i) => ({ cells, n: head + 2 + i }));
+		for (const [i, title] of unknown) {
+			if (body.some((r) => !blank(r.cells[i]))) add('warn', name, head + 1, `Колоната „${title}“ не е от шаблона и се пропуска.`);
+		}
+		for (const col of COLUMNS[name]) if (!at.has(col) && body.some((r) => r.cells.some((c) => !blank(c)))) add('info', name, head + 1, `Колоната „${col}“ липсва и се приема за празна.`);
+		return body
+			.filter((r) => [...at.values()].some((i) => !blank(r.cells[i])))
+			.map((r) => ({
+				n: r.n,
+				get: (col: string) => {
+					const i = at.get(col);
+					const c = i === undefined ? null : r.cells[i];
+					return blank(c) ? null : c;
+				}
+			}));
+	}
+
+	/** Чете клетка с дадена функция; при неразбираема стойност записва грешка и връща undefined. */
+	function word<T>(dict: Map<string, T>, sheet: string, row: Row, col: string): T | undefined {
+		const c = row.get(col);
+		if (c === null) return undefined;
+		const v = dict.get(key(text(c)));
+		if (v === undefined) add('error', sheet, row.n, `„${col}“: не разбирам „${text(c)}“. Изберете стойност от списъка.`);
+		return v;
+	}
+	function money(sheet: string, row: number, col: string, c: Cell): Cents | undefined {
+		if (c === null) return undefined;
+		let n: number | null = null;
+		if (typeof c === 'number') n = c;
+		else if (typeof c === 'string') {
+			if (/лв|лева|bgn/i.test(c)) {
+				add('error', sheet, row, `„${col}“: „${text(c)}“ е в лева. Всички суми са в евро (разделете на 1,95583).`);
+				return undefined;
+			}
+			n = readNumber(c.replace(/€|eur|евро/gi, ''));
+		}
+		if (n === null || Math.abs(n) > 1e9) {
+			add('error', sheet, row, `„${col}“: „${text(c)}“ не е сума.`);
+			return undefined;
+		}
+		const cents = Math.round(Number((n * 100).toFixed(6)));
+		if (Math.abs(n * 100 - cents) > 1e-4) add('warn', sheet, row, `„${col}“: ${String(n).replace('.', ',')} е закръглено до ${formatEur(cents)}.`);
+		return cents;
+	}
+	function whole(sheet: string, row: Row, col: string, min = 0, max = 99): number | undefined {
+		const c = row.get(col);
+		if (c === null) return undefined;
+		const n = readNumber(c);
+		if (n === null || !Number.isInteger(n) || n < min || n > max) {
+			add('error', sheet, row.n, `„${col}“: „${text(c)}“ трябва да е цяло число от ${min} до ${max}.`);
+			return undefined;
+		}
+		return n;
+	}
+
+	// ── Сграда ────────────────────────────────────────────────
+	const S = 'Сграда';
+	const fields = new Map<Field, { c: Cell; n: number }>();
+	const fieldKeys = new Map(FIELDS.map((f) => [key(f), f]));
+	for (const r of table('Сграда', true)) {
+		if (r.get('Стойност') === null) continue;
+		const f = fieldKeys.get(key(text(r.get('Поле'))));
+		if (f) fields.set(f, { c: r.get('Стойност'), n: r.n });
+		else add('warn', S, r.n, `Полето „${text(r.get('Поле'))}“ не е от шаблона и се пропуска.`);
+	}
+	const fieldText = (f: Field) => text(fields.get(f)?.c);
+	const fieldMoney = (f: Field) => {
+		const x = fields.get(f);
+		return x ? money(S, x.n, f, x.c) : undefined;
+	};
+	const fieldWord = <T>(dict: Map<string, T>, f: Field): T | undefined => {
+		const x = fields.get(f);
+		if (!x) return undefined;
+		const v = dict.get(key(text(x.c)));
+		if (v === undefined) add('error', S, x.n, `„${f}“: не разбирам „${text(x.c)}“. Изберете стойност от списъка.`);
+		return v;
+	};
+
+	const version = fieldText('Версия на шаблона').replace(',', '.');
+	if (version && version !== TEMPLATE_VERSION) add('warn', S, fields.get('Версия на шаблона')?.n, `Файлът е по шаблон ${version}, а Domovapp чете ${TEMPLATE_VERSION}. Проверете прегледа внимателно.`);
+	const name = fieldText('Име');
+	if (!name) add('error', S, undefined, 'Въведете „Име“ на етажната собственост.');
+	const startCell = fields.get('Първи месец');
+	const startMonth = startCell ? readMonth(startCell.c) : null;
+	if (!startMonth) add('error', S, startCell?.n, startCell ? `„Първи месец“: не разбирам „${text(startCell.c)}“. Пишете го като 2026-12.` : 'Въведете „Първи месец“, например 2026-12.');
+	else if (startMonth > monthOf(today)) add('info', S, startCell?.n, 'Първият месец е в бъдещето.');
+
+	const fundMethod = fieldWord(FUNDS, 'Фонд „Ремонт“') ?? 'off';
+	const fundAmount = fieldMoney('Сума за фонда на месец') ?? 0;
+	const needsAmount = fundMethod === 'fixed' || fundMethod === 'idealParts';
+	if (needsAmount && fundAmount <= 0) add('error', S, fields.get('Сума за фонда на месец')?.n, 'Въведете „Сума за фонда на месец“.');
+	if (!needsAmount && fundAmount) add('warn', S, fields.get('Сума за фонда на месец')?.n, 'Сумата за фонда не се ползва при избрания начин.');
+
+	const cashier = fieldWord(YES_NO, 'Има касиер') ?? false;
+	const openingHolder = fieldWord(HOLDERS, 'Парите в началото са у');
+	if (openingHolder === 'k' && !cashier) add('error', S, fields.get('Парите в началото са у')?.n, 'Парите са у касиера, но „Има касиер“ не е „Да“.');
+
+	const occupied = fieldMoney('Годишна вноска, обитаван имот');
+	const empty = fieldMoney('Годишна вноска, необитаван имот');
+	const dueField = fields.get('Срок за годишната вноска');
+	let dueMonth = 6;
+	if (dueField) {
+		const byName = MONTHS.indexOf(text(dueField.c).toLowerCase()) + 1;
+		const n = byName || readNumber(dueField.c);
+		if (n && Number.isInteger(n) && n >= 1 && n <= 12) dueMonth = n;
+		else add('error', S, dueField.n, `„Срок за годишната вноска“: напишете месец, например юни.`);
+	}
+	if ((occupied ?? 0) < 0 || (empty ?? 0) < 0) add('error', S, undefined, 'Годишната вноска не може да е отрицателна.');
+
+	const settings: Settings = {
+		name,
+		address: fieldText('Адрес') || undefined,
+		startMonth: startMonth ?? monthOf(today),
+		openingCash: fieldMoney('Пари в касата в началото') ?? 0,
+		fund: { method: fundMethod, amount: needsAmount ? fundAmount : 0 },
+		minWage: { ...MIN_WAGE },
+		holders: cashier ? [{ id: 'main', name: 'Домоуправител' }, { id: 'k', name: 'Касиер' }] : undefined,
+		openingHolder: cashier ? openingHolder : undefined,
+		annual: occupied || empty ? { occupied: occupied ?? 0, empty: empty ?? 0, dueMonth } : undefined,
+		onSale: fieldWord(ON_SALE, 'При продажба на имот сметката') ?? 'keep'
+	};
+	if (!fields.has('Пари в касата в началото')) add('warn', S, undefined, 'Няма „Пари в касата в началото“ — приема се 0,00 €.');
+
+	// ── Входове ───────────────────────────────────────────────
+	interface Ent {
+		id: string;
+		name: string;
+		building: { id: string; name: string };
+	}
+	const buildings: Array<{ id: string; name: string }> = [];
+	const entrances: Ent[] = [];
+	const buildingFor = (n: string) => {
+		let b = buildings.find((x) => idKey(x.name) === idKey(n));
+		if (!b) buildings.push((b = { id: newId('b'), name: n }));
+		return b;
+	};
+	for (const r of table('Входове')) {
+		const e = text(r.get('Вход'));
+		const b = buildingFor(text(r.get('Сграда')) || buildings.at(-1)?.name || 'Блок');
+		if (!e) add('error', 'Входове', r.n, 'Липсва име на входа.');
+		else if (entrances.some((x) => x.building === b && idKey(x.name) === idKey(e))) add('error', 'Входове', r.n, `Вход „${e}“ е повторен.`);
+		else entrances.push({ id: newId('e'), name: e, building: b });
+	}
+	const unitRows = table('Обекти', true);
+	if (!entrances.length) {
+		// Без лист „Входове“ входовете се вземат от „Обекти“.
+		for (const r of unitRows) {
+			const b = buildingFor(text(r.get('Сграда')) || 'Блок');
+			const e = text(r.get('Вход')) || 'А';
+			if (!entrances.some((x) => x.building === b && idKey(x.name) === idKey(e))) entrances.push({ id: newId('e'), name: e, building: b });
+		}
+		if (entrances.length) add('info', 'Входове', undefined, 'Листът е празен — входовете са взети от „Обекти“.');
+	}
+	const matchEntrances = (b: string, e: string) => entrances.filter((x) => (!b || idKey(x.building.name) === idKey(b)) && (!e || idKey(x.name) === idKey(e)));
+
+	// ── Обекти ────────────────────────────────────────────────
+	const U = 'Обекти';
+	const units: Unit[] = [];
+	const entOf = new Map<string, Ent>();
+	const parts: Array<{ unit: Unit; n: number; percent: boolean }> = [];
+	const noFloor: string[] = [];
+	for (const r of unitRows) {
+		const number = text(r.get('Имот №'));
+		if (!number) {
+			add('error', U, r.n, 'Липсва „Имот №“.');
+			continue;
+		}
+		const found = matchEntrances(text(r.get('Сграда')), text(r.get('Вход')));
+		if (found.length !== 1) {
+			const where = [text(r.get('Сграда')), text(r.get('Вход'))].filter(Boolean).join(', ');
+			add('error', U, r.n, found.length ? `Имот ${number}: посочете входа${where ? ' и сградата' : ''}, защото има повече от един.` : `Имот ${number}: няма вход „${where}“ в лист „Входове“.`);
+			continue;
+		}
+		const ent = found[0];
+		if (units.some((u) => u.entranceId === ent.id && idKey(u.number) === idKey(number))) {
+			add('error', U, r.n, `Имот ${number} е повторен във вход ${ent.name}. Ако е гараж или магазин, пишете го с буква: Г${number}, М${number}.`);
+			continue;
+		}
+		const kind = word(KINDS, U, r, 'Вид') ?? 'apartment';
+		const floor = whole(U, r, 'Етаж', -5, 60);
+		if (r.get('Етаж') === null) noFloor.push(number);
+		const people = r.get('Живущи');
+		const peopleUnknown = people !== null && /^\?+$|^не се знае$/i.test(text(people));
+		const residents = peopleUnknown ? undefined : whole(U, r, 'Живущи');
+		let occupancy = word(OCCUPANCIES, U, r, 'Статус');
+		occupancy ??= residents === undefined ? 'unknown' : residents > 0 ? 'occupied' : 'empty';
+		if (occupancy === 'empty' && residents) add('warn', U, r.n, `Имот ${number} е необитаван, но има ${residents} живущи. Брои се като 1.`);
+		if (occupancy === 'occupied' && residents === 0) add('warn', U, r.n, `Имот ${number} е обитаван, но с 0 живущи. Брои се като 1.`);
+		const kids = whole(U, r, 'Деца под 6 г.') ?? 0;
+		if (residents !== undefined && kids > residents) add('error', U, r.n, `Имот ${number}: децата под 6 г. са повече от живущите. „Живущи“ са всички, заедно с децата.`);
+		const areaCell = r.get('Площ (м²)');
+		const area = areaCell === null ? undefined : (readNumber(areaCell) ?? undefined);
+		if (areaCell !== null && (area === undefined || area < 0)) add('error', U, r.n, `„Площ (м²)“: „${text(areaCell)}“ не е число.`);
+		const unit: Unit = {
+			id: newId('u'),
+			entranceId: ent.id,
+			number,
+			kind,
+			floor: floor ?? 1,
+			areaM2: area || undefined,
+			residents: residents ?? (occupancy === 'empty' ? 0 : 1),
+			kidsUnder6: kids,
+			pets: whole(U, r, 'Животни') ?? 0,
+			occupancy,
+			participates: word(YES_NO, U, r, 'Участва в общите разходи') ?? true,
+			opening: 0
+		};
+		const ic = r.get('Ид. части (%)');
+		if (ic !== null) {
+			const percent = typeof ic === 'object' && 'percent' in ic;
+			const v = percent ? (ic as { percent: number }).percent : readNumber(typeof ic === 'string' ? ic.replace('%', '') : ic);
+			if (v === null || v < 0 || v > 100) add('error', U, r.n, `„Ид. части (%)“: „${text(ic)}“ трябва да е от 0 до 100.`);
+			else if (v > 0) {
+				unit.idealPart = v;
+				parts.push({ unit, n: r.n, percent: percent || (typeof ic === 'string' && ic.includes('%')) });
+			}
+		}
+		units.push(unit);
+		entOf.set(unit.id, ent);
+	}
+	if (!unitRows.length) add('error', U, undefined, 'Няма нито един имот.');
+	if (units.length > 2000) add('error', U, undefined, 'Най-много 2000 имота.');
+	if (noFloor.length) add('warn', U, undefined, `Без етаж: ${list(noFloor)}. Приема се етаж 1.`);
+	const total = () => parts.reduce((s, x) => s + x.unit.idealPart!, 0);
+	if (parts.length > 1 && !parts.some((x) => x.percent) && Math.abs(total() - 1) < 0.02) {
+		for (const x of parts) x.unit.idealPart! *= 100;
+		add('info', U, undefined, 'Идеалните части са записани като дроби (сборът е 1) и са превърнати в проценти.');
+	}
+	for (const x of parts) x.unit.idealPart = Math.round(x.unit.idealPart! * 1e6) / 1e6;
+	if (parts.length) {
+		if (Math.abs(total() - 100) > 0.05) add('warn', U, undefined, `Сборът на идеалните части е ${total().toLocaleString('bg-BG', { maximumFractionDigits: 3 })}%, а не 100%. Проверете дали няма грешно число.`);
+	}
+
+	const label = (u: Unit) => (entrances.length > 1 ? `${u.number} (вх. ${entOf.get(u.id)!.name})` : u.number);
+
+	/** Имот по номер. Входът и сградата са нужни само при повторени номера. Чете и „А/7“. */
+	function findUnit(sheet: string, row: number, ref: string, b = '', e = ''): Unit | undefined {
+		const inside = (ent: string, num: string) => {
+			const ok = new Set(matchEntrances(b, ent).map((x) => x.id));
+			return units.filter((u) => ok.has(u.entranceId) && idKey(u.number) === idKey(num));
+		};
+		let found = inside(e, ref);
+		if (!found.length && ref.includes('/')) {
+			const i = ref.indexOf('/');
+			found = inside(ref.slice(0, i), ref.slice(i + 1));
+		}
+		if (found.length === 1) return found[0];
+		add('error', sheet, row, found.length ? `Имот ${ref} го има в няколко входа. Посочете входа.` : `Няма имот „${ref}“${e ? ` във вход „${e}“` : ''} в лист „Обекти“.`);
+		return undefined;
+	}
+	function unitOf(sheet: string, r: Row): Unit | undefined {
+		const ref = text(r.get('Имот №'));
+		if (!ref) {
+			add('error', sheet, r.n, 'Липсва „Имот №“.');
+			return undefined;
+		}
+		return findUnit(sheet, r.n, ref, text(r.get('Сграда')), text(r.get('Вход')));
+	}
+
+	// ── Хора ──────────────────────────────────────────────────
+	const primary = new Set<string>();
+	let extraPeople = 0;
+	for (const r of table('Хора')) {
+		const u = unitOf('Хора', r);
+		if (!u) continue;
+		const main = word(YES_NO, 'Хора', r, 'Основен контакт') ?? false;
+		if (main && primary.has(u.id)) add('warn', 'Хора', r.n, `Имот ${label(u)} има повече от един основен контакт. Остава първият.`);
+		if (u.contact) extraPeople++;
+		if (!u.contact || (main && !primary.has(u.id))) {
+			u.contact = { name: text(r.get('Име')) || undefined, phone: text(r.get('Телефон')) || undefined, email: text(r.get('Имейл')) || undefined };
+		}
+		if (main) primary.add(u.id);
+	}
+	if (extraPeople) add('info', 'Хора', undefined, `Domovapp пази по един контакт на имот. ${extraPeople === 1 ? 'Още 1 човек остава' : `Още ${extraPeople} души остават`} само във файла.`);
+
+	// ── Начални салда ─────────────────────────────────────────
+	const B = 'Начални салда';
+	const seen = new Set<string>();
+	for (const r of table(B)) {
+		const owes = money(B, r.n, 'Дължи (€)', r.get('Дължи (€)')) ?? 0;
+		const ahead = money(B, r.n, 'Платено напред (€)', r.get('Платено напред (€)')) ?? 0;
+		const u = unitOf(B, r);
+		if (!u) continue;
+		if (owes < 0 || ahead < 0) add('error', B, r.n, 'Пишете сумите без минус: дългът е в „Дължи“, а надплатеното в „Платено напред“.');
+		if (owes && ahead) add('error', B, r.n, `Имот ${label(u)} не може едновременно да дължи и да е платил напред.`);
+		if (seen.has(u.id)) add('error', B, r.n, `Имот ${label(u)} е повторен.`);
+		seen.add(u.id);
+		u.opening = ahead - owes;
+	}
+
+	// ── Категории ─────────────────────────────────────────────
+	const C = 'Категории';
+	const categories: Category[] = [];
+	const catRows = table(C);
+	for (const r of catRows) {
+		const n = text(r.get('Категория'));
+		if (!n) {
+			add('error', C, r.n, 'Липсва име на категорията.');
+			continue;
+		}
+		if (categories.some((c) => nameKey(c.name) === nameKey(n))) {
+			add('error', C, r.n, `Категория „${n}“ е повторена.`);
+			continue;
+		}
+		if (r.get('Как се дели') === null) add('error', C, r.n, `„${n}“: изберете как се дели.`);
+		const cat: Category = { id: newId('c'), name: n, method: word(METHODS, C, r, 'Как се дели') ?? 'equal' };
+		const split = (col: string) => text(r.get(col)).split(/[,;]/).map((x) => x.trim()).filter(Boolean);
+		const kinds = split('Само за вид').flatMap((w) => {
+			const k = KINDS.get(key(w));
+			if (!k) add('error', C, r.n, `„Само за вид“: не разбирам „${w}“.`);
+			return k ? [k] : [];
+		});
+		const only = split('Само за имоти').flatMap((w) => findUnit(C, r.n, w)?.id ?? []);
+		if (kinds.length) cat.onlyKinds = kinds;
+		if (only.length) cat.onlyUnits = only;
+		categories.push(cat);
+	}
+	if (!catRows.length) {
+		categories.push(...DEFAULT_CATEGORIES.map((c) => ({ id: newId('c'), ...c })));
+		add('info', C, undefined, 'Няма въведени категории — ползват се обичайните на Domovapp.');
+	}
+	const catByName = (n: string) => categories.find((c) => nameKey(c.name) === nameKey(n));
+
+	// ── Разходи ───────────────────────────────────────────────
+	const X = 'Разходи';
+	type Planned = { op: Op; text: string; sheet: string; row: number };
+	const planned: Planned[] = [];
+	const holder = (sheet: string, r: Row, col: string): string | undefined => {
+		const h = word(HOLDERS, sheet, r, col);
+		if (h === 'k' && !cashier) {
+			add('error', sheet, r.n, `„${col}“ е „Касиер“, но в лист „Сграда“ „Има касиер“ не е „Да“.`);
+			return undefined;
+		}
+		return cashier ? (h ?? 'main') : undefined;
+	};
+	const twice = new Map<string, number>();
+	const repeated = (sheet: string, row: number, id: string, what: string) => {
+		const k = `${sheet}|${id}`;
+		if (twice.has(k)) add('warn', sheet, row, `${what} прилича на ред ${twice.get(k)}. Ако е въведено два пъти, изтрийте единия ред.`);
+		else twice.set(k, row);
+	};
+	let lastData = settings.startMonth;
+	for (const r of table(X)) {
+		const before = issues.length;
+		const mc = r.get('Месец');
+		const month = mc === null ? null : readMonth(mc);
+		if (!month) add('error', X, r.n, mc === null ? 'Липсва „Месец“.' : `„Месец“: не разбирам „${text(mc)}“. Пишете го като 2026-12.`);
+		const cn = text(r.get('Категория'));
+		const cat = cn ? catByName(cn) : undefined;
+		if (!cat) add('error', X, r.n, cn ? `Няма категория „${cn}“ в лист „Категории“.` : 'Липсва „Категория“.');
+		const amount = money(X, r.n, 'Сума (€)', r.get('Сума (€)'));
+		if (r.get('Сума (€)') === null) add('error', X, r.n, 'Липсва „Сума (€)“.');
+		const b = text(r.get('Сграда'));
+		const e = text(r.get('Вход'));
+		let scope: Scope = { level: 'all' };
+		if (b || e) {
+			const found = matchEntrances(b, e);
+			if (!found.length) add('error', X, r.n, `Няма такава сграда или вход: „${[b, e].filter(Boolean).join(', ')}“.`);
+			else if (!e) scope = buildings.length > 1 ? { level: 'building', id: found[0].building.id } : scope;
+			else if (found.length > 1) add('error', X, r.n, `Вход „${e}“ го има в няколко сгради. Посочете сградата.`);
+			else scope = entrances.length > 1 ? { level: 'entrance', id: found[0].id } : scope;
+		}
+		const by = word(PAID_BY, X, r, 'Кой плати') ?? 'cash';
+		const h = holder(X, r, 'При кого са парите');
+		const nb = text(r.get('Имот на съседа'));
+		let paid: PaidFrom = by === 'fund' ? { from: 'fund', holder: h } : { from: 'cash', holder: h };
+		if (by === 'neighbour') {
+			const u = nb ? findUnit(X, r.n, nb) : undefined;
+			if (!nb) add('error', X, r.n, 'Платил е съсед — посочете „Имот на съседа“.');
+			if (u) paid = { from: 'cash', holder: h, refundTo: u.id };
+		} else if (nb) add('warn', X, r.n, '„Имот на съседа“ се ползва само когато е платил съсед.');
+		if (by === 'fund' && fundMethod === 'off') add('warn', X, r.n, 'Платено е от фонд „Ремонт“, но такъв фонд не е избран в лист „Сграда“.');
+		if (issues.slice(before).some((i) => i.level === 'error') || !month || !cat || amount === undefined) continue;
+		if (month > monthOf(today)) add('warn', X, r.n, `Месецът ${month} е в бъдещето.`);
+		const rec: Expense = {
+			id: newId('x'),
+			month,
+			categoryId: cat.id,
+			amount,
+			scope,
+			period: text(r.get('За период')) || undefined,
+			doc: text(r.get('Документ №')) || undefined,
+			note: text(r.get('Бележка')) || undefined,
+			paid
+		};
+		repeated(X, r.n, [month, cat.id, amount, JSON.stringify(scope), rec.period, rec.doc, rec.note].join('|'), 'Този разход');
+		if (month > lastData) lastData = month;
+		planned.push({ sheet: X, row: r.n, op: { t: 'put', c: 'expenses', r: rec }, text: `Разход „${cat.name}“ за ${month}: ${formatEur(amount)} (от Excel)` });
+	}
+
+	// ── Плащания ──────────────────────────────────────────────
+	const P = 'Плащания';
+	const pays: Array<{ rec: Payment; n: number; u: Unit }> = [];
+	const receipts = new Map<number, { rec: Payment; n: number }>();
+	for (const r of table(P)) {
+		const before = issues.length;
+		const dc = r.get('Дата');
+		const date = dc === null ? null : readDate(dc);
+		if (!date) add('error', P, r.n, dc === null ? 'Липсва „Дата“.' : `„Дата“: не разбирам „${text(dc)}“. Пишете я като 05.12.2026.`);
+		const u = unitOf(P, r);
+		const amount = money(P, r.n, 'Сума (€)', r.get('Сума (€)'));
+		if (r.get('Сума (€)') === null) add('error', P, r.n, 'Липсва „Сума (€)“.');
+		const method = word(PAY_METHODS, P, r, 'Начин') ?? 'cash';
+		const h = holder(P, r, 'Кой прибра парите');
+		const receipt = whole(P, r, 'Разписка №', 1, 999_999) ?? 0;
+		if (issues.slice(before).some((i) => i.level === 'error') || !date || !u || amount === undefined) continue;
+		if (date > today) add('warn', P, r.n, `Датата ${text({ date })} е в бъдещето.`);
+		const rec: Payment = { id: newId('p'), unitId: u.id, date, amount, method, receipt, holder: h, note: text(r.get('Бележка')) || undefined };
+		if (receipt) {
+			const first = receipts.get(receipt);
+			if (first && (first.rec.date !== date || first.rec.holder !== h || first.rec.method !== method))
+				add('error', P, r.n, `Разписка № ${receipt} вече е на ред ${first.n} с друга дата, начин или човек. Един номер е само за едно плащане.`);
+			if (!first) receipts.set(receipt, { rec, n: r.n });
+		}
+		repeated(P, r.n, [u.id, date, amount].join('|'), `Плащането на имот ${label(u)}`);
+		if (monthOf(date) > lastData) lastData = monthOf(date);
+		pays.push({ rec, n: r.n, u });
+	}
+	pays.sort((a, b) => a.rec.date.localeCompare(b.rec.date) || a.n - b.n);
+	let next = Math.max(0, ...receipts.keys());
+	const auto = pays.filter((p) => !p.rec.receipt);
+	for (const p of auto) p.rec.receipt = ++next;
+	if (auto.length) add('info', P, undefined, auto.length === 1 ? `1 плащане е без номер на разписка и получава № ${next}.` : `${auto.length} плащания са без номер на разписка. Получават номера от ${auto[0].rec.receipt} до ${next} по реда на датите.`);
+	for (const { rec, n, u } of pays)
+		planned.push({ sheet: P, row: n, op: { t: 'put', c: 'payments', r: rec }, text: `Плащане от имот ${label(u)}: ${formatEur(rec.amount)}, разписка № ${rec.receipt} (от Excel)` });
+
+	// ── Освобождавания ────────────────────────────────────────
+	const F = 'Освобождавания';
+	const now = monthOf(today) > lastData ? monthOf(today) : lastData;
+	for (const r of table(F)) {
+		const u = unitOf(F, r);
+		const limit = (col: string): string | null | undefined => {
+			const c = r.get(col);
+			if (c === null) return null;
+			const m = readMonth(c);
+			if (!m) add('error', F, r.n, `„${col}“: не разбирам „${text(c)}“. Пишете го като 2026-12.`);
+			return m ?? undefined;
+		};
+		const from = limit('От месец');
+		const to = limit('До месец');
+		if (!u || from === undefined || to === undefined) continue;
+		if (from && to && to < from) {
+			add('error', F, r.n, '„До месец“ е преди „От месец“.');
+			continue;
+		}
+		if (to && to < settings.startMonth) {
+			add('info', F, r.n, `Имот ${label(u)}: освобождаването е изтекло преди първия месец и се пропуска.`);
+			continue;
+		}
+		// Книгата пази освобождаването без дати и то важи за всички неприключени месеци (RG-18).
+		if ((from && from > settings.startMonth) || (to && to < now)) {
+			add('error', F, r.n, `Имот ${label(u)}: Domovapp още не смята освобождаване само за част от месеците и сметките биха излезли грешни. Изтрийте реда или оставете „От месец“ и „До месец“ празни, за да важи за целия период.`);
+			continue;
+		}
+		if (to) add('warn', F, r.n, `Имот ${label(u)}: освобождаването е до ${to}. Domovapp няма да го спре сам — махнете го тогава в „Имоти“.`);
+		const what = text(r.get('От какво'));
+		const reason = text(r.get('Причина'));
+		if (!what || ['всичко', 'всички', 'всички вноски', 'всички категории'].includes(key(what))) {
+			if (!reason) add('error', F, r.n, `Имот ${label(u)}: въведете причина за освобождаването.`);
+			u.exempt = { reason };
+			continue;
+		}
+		for (const w of catByName(what) ? [what] : what.split(/[,;]/)) {
+			const cat = catByName(w);
+			if (!cat) add('error', F, r.n, `„От какво“: няма категория „${w.trim()}“. Изберете „Всичко“ или име от лист „Категории“.`);
+			else if (!u.excludedFrom?.includes(cat.id)) u.excludedFrom = [...(u.excludedFrom ?? []), cat.id];
+		}
+	}
+
+	// ── Информация ────────────────────────────────────────────
+	const info = table('Информация');
+	if (info.length) add('info', 'Информация', undefined, `${info.length === 1 ? '1 ред остава' : `${info.length} реда остават`} само във файла. Domovapp още няма място за тях.`);
+	for (const r of info) {
+		if (COLUMNS.Информация.some((c) => /парол|password|\bпин\b|\bpin\b/i.test(text(r.get(c))))) add('warn', 'Информация', r.n, 'Тук изглежда има парола или ПИН. Изтрийте я от файла.');
+	}
+
+	// ── Идеални части, когато са нужни ────────────────────────
+	const usesParts = fundMethod === 'idealParts' || planned.some((p) => p.op.t === 'put' && p.op.c === 'expenses' && categories.find((c) => c.id === (p.op as { r: Expense }).r.categoryId)?.method === 'idealParts');
+	const without = units.filter((u) => u.participates && !u.exempt && !u.idealPart);
+	if (usesParts && without.length) add('warn', U, undefined, `Без идеални части: ${list(without.map(label))}. Тези имоти няма да получат дял от разходите и фонда, които се делят по идеални части.`);
+
+	// ── Операции ──────────────────────────────────────────────
+	const setup: Array<{ op: Op; text: string; sheet: string; row?: number }> = [
+		{ sheet: S, op: { t: 'init', settings }, text: `Създадена е етажната собственост „${name}“ от Excel файл` },
+		...buildings.map((b) => ({ sheet: 'Входове', op: { t: 'put', c: 'buildings', r: b } as Op, text: `Сграда „${b.name}“` })),
+		...entrances.map((e) => ({ sheet: 'Входове', op: { t: 'put', c: 'entrances', r: { id: e.id, buildingId: e.building.id, name: e.name } } as Op, text: `Вход „${e.name}“` })),
+		...categories.map((c) => ({ sheet: C, op: { t: 'put', c: 'categories', r: c } as Op, text: `Категория „${c.name}“` })),
+		...units.map((u) => ({ sheet: U, op: { t: 'put', c: 'units', r: u } as Op, text: `Имот ${label(u)}` }))
+	];
+	let book: Book | null = null;
+	const items: ImportResult['items'] = [];
+	for (const x of [...setup, ...planned]) {
+		const err = check(book, x.op);
+		if (err) {
+			add('error', x.sheet, x.row, err);
+			continue;
+		}
+		book = apply(book, x.op);
+		items.push({ op: x.op, text: x.text });
+	}
+	if (book) for (const i of checks(book)) add('warn', X, undefined, i.text);
+
+	const rank: Record<Level, number> = { error: 0, warn: 1, info: 2 };
+	issues.sort((a, b) => rank[a.level] - rank[b.level]);
+	const ok = !issues.some((i) => i.level === 'error');
+	return { issues, items, book: units.length ? book : null, ok };
+}
+
+function list(names: string[]): string {
+	return names.length > 12 ? `${names.slice(0, 12).join(', ')} и още ${names.length - 12}` : names.join(', ');
+}
+
+/** До кой месец са сметките в прегледа. */
+export const previewMonth = (book: Book, today: string) => lastMonth(book, new Date(`${today}T12:00:00`));
