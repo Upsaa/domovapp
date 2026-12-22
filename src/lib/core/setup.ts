@@ -2,6 +2,8 @@
 import { newId, type Entry, type Op } from './ops.ts';
 import type { Category, Settings, Unit, UnitKind } from './types.ts';
 
+export { MIN_WAGE } from './wage.ts';
+
 export interface EntranceInput {
 	name: string;
 	/** Номер на първия имот. */
@@ -12,7 +14,17 @@ export interface EntranceInput {
 	floors: number;
 	/** Етажът на първия имот (обикновено 1). */
 	firstFloor: number;
+	/** Други имоти във входа: гаражи, паркоместа, мазета, магазини — по брой. */
+	extra?: Partial<Record<UnitKind, number>>;
 }
+
+/** Как се номерират и на кой етаж са имотите, създадени наведнъж. */
+const EXTRA: Array<[UnitKind, string, number]> = [
+	['shop', 'М', 0],
+	['garage', 'Г', 0],
+	['parking', 'П', 0],
+	['storage', 'С', -1]
+];
 
 export interface BuildingInput {
 	name: string;
@@ -22,6 +34,8 @@ export interface BuildingInput {
 export interface SetupInput {
 	settings: Settings;
 	buildings: BuildingInput[];
+	/** Категориите с правилата. Без тях — DEFAULT_CATEGORIES. */
+	categories?: Array<Omit<Category, 'id'>>;
 }
 
 export const DEFAULT_CATEGORIES: Array<Omit<Category, 'id'>> = [
@@ -33,8 +47,13 @@ export const DEFAULT_CATEGORIES: Array<Omit<Category, 'id'>> = [
 	{ name: 'Други', method: 'equal' }
 ];
 
-/** 2026: 620,20 € (ЗУЕС чл. 50 изисква минимум 1% от МРЗ за фонда). */
-export const MIN_WAGE: Record<string, number> = { '2026': 62020 };
+/** Видове, които обичайно участват в поддръжката. Другите се избират при настройката. */
+export const LIVING_KINDS: UnitKind[] = ['apartment', 'shop', 'office', 'studio'];
+
+/** Правилото по закона (ЗУЕС): поддръжката на човек (чл. 51), ремонтите по идеални части (чл. 48). */
+export function lawful(c: Omit<Category, 'id'>): Omit<Category, 'id'> {
+	return { ...c, method: c.method === 'idealParts' ? 'idealParts' : 'perResident', exceptFloors: undefined, decision: undefined };
+}
 
 export function newUnit(entranceId: string, number: string, floor: number, kind: UnitKind = 'apartment'): Unit {
 	return {
@@ -67,9 +86,15 @@ export function setupOps(input: SetupInput): Array<{ op: Op; text: string }> {
 				const unit = newUnit(entranceId, String(e.from + i), e.firstFloor + Math.floor(i / perFloor));
 				out.push({ op: { t: 'put', c: 'units', r: unit }, text: `Имот ${unit.number}` });
 			}
+			for (const [kind, letter, floor] of EXTRA) {
+				for (let i = 1; i <= (e.extra?.[kind] ?? 0); i++) {
+					const unit: Unit = { ...newUnit(entranceId, `${letter}${i}`, floor, kind), ...(kind === 'shop' ? {} : { residents: 0, occupancy: 'empty' as const }) };
+					out.push({ op: { t: 'put', c: 'units', r: unit }, text: `Имот ${unit.number}` });
+				}
+			}
 		}
 	}
-	for (const c of DEFAULT_CATEGORIES) {
+	for (const c of input.categories ?? DEFAULT_CATEGORIES) {
 		out.push({ op: { t: 'put', c: 'categories', r: { id: newId('c'), ...c } }, text: `Категория „${c.name}“` });
 	}
 	return out;

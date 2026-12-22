@@ -34,7 +34,7 @@
 					<p class="label">В касата</p>
 					<p class="big num">{formatEur(s.cash)}</p>
 					<p class="hint">{#each holdersOf(book.settings) as h, i (h.id)}{i ? ' · ' : ''}{h.name}: {formatEur(s.cashByHolder.get(h.id) ?? 0)}{/each}</p>
-					<p class="hint">Фонд „Ремонт“ (начислен): {formatEur(s.fund)}</p>
+					<p class="hint">Във фонд „Ремонт“: {formatEur(s.fund.inHand)}{s.fund.missing ? ` · дължат се още ${formatEur(s.fund.missing)}` : ''}</p>
 				</section>
 				<section class="card">
 					<p class="label muted">Дължат</p>

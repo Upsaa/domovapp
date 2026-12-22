@@ -5,6 +5,17 @@ export function monthOf(date: Date | string): Month {
 	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 }
 
+/** Днес по местно време: "2027-01-05". */
+export function todayIso(d: Date = new Date()): string {
+	return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** Последният ден на месеца: "2027-06" → "2027-06-30". */
+export function lastDayOf(m: Month): string {
+	const [y, mo] = m.split('-').map(Number);
+	return `${m}-${String(new Date(Date.UTC(y, mo, 0)).getUTCDate()).padStart(2, '0')}`;
+}
+
 export function addMonths(m: Month, n: number): Month {
 	const [y, mo] = m.split('-').map(Number);
 	const d = new Date(y, mo - 1 + n, 1);

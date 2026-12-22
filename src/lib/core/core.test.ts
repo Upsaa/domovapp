@@ -10,7 +10,7 @@ import {
 	chargesForMonth,
 	checks,
 	formerAccounts,
-	fundBalance,
+	fundState,
 	paidShare,
 	summarize,
 	weightOf
@@ -132,14 +132,16 @@ describe('фонд „Ремонт“ (RG-07)', () => {
 	it('законов минимум: 1% от МРЗ', () => {
 		const b = tiny({ method: 'legalMin', amount: 0 });
 		const f = chargesForMonth(b, '2026-12').filter((c) => c.source === 'fund');
-		expect(f[0].amount).toBe(620);
+		// 1% от 620,20 € е 6,202 € — закръгля се нагоре, защото законът казва „не по-малко от“.
+		expect(f[0].amount).toBe(621);
 	});
 	it('по идеални части', () => {
 		const b = tiny({ method: 'idealParts', amount: 1000 });
 		b.units = b.units.map((u, i) => ({ ...u, idealPart: [20, 30, 50, 10][i] }));
 		const f = chargesForMonth(b, '2026-12').filter((c) => c.source === 'fund');
 		expect(f.map((c) => c.amount)).toEqual([200, 300, 500]);
-		expect(fundBalance(b)).toBe(1000);
+		// Начислено е, но никой не е платил, затова във фонда няма пари.
+		expect(fundState(b)).toMatchObject({ charged: 1000, missing: 1000, inHand: 0 });
 	});
 });
 

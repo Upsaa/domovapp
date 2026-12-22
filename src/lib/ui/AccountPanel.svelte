@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { annualStatus, type Account } from '../core/ledger.ts';
+	import { annualStatus, fundIsSeparate, type Account } from '../core/ledger.ts';
 	import { formatEur } from '../core/money.ts';
 	import { monthLabel } from '../core/months.ts';
 	import type { Book, Charge } from '../core/types.ts';
@@ -31,6 +31,8 @@
 		return [...out.entries()].sort(([a], [b]) => b.localeCompare(a));
 	});
 	const payments = $derived(book.payments.filter((p) => p.unitId === unitId).sort((a, b) => b.date.localeCompare(a.date)));
+	const separate = $derived(fundIsSeparate(book));
+	const others = $derived(unit.owner ? book.units.filter((u) => u.owner === unit.owner && u.id !== unit.id) : []);
 	const ownExpenses = $derived(book.expenses.filter((e) => e.paid.from === 'unit' && e.paid.unitId === unitId));
 </script>
 
@@ -40,6 +42,8 @@
 		<span class={['badge', account.status]}>{STATUS_SIGN[account.status]} {STATUS_TEXT[account.status]}</span>
 	</div>
 	<p class={['bal', 'num', account.status]}>{formatEur(account.balance, { sign: true })}</p>
+	{#if others.length}<p class="muted small">Общ собственик с {others.map((u) => u.number).join(', ')}. Статусът е според общата им сметка.</p>{/if}
+	{#if separate}<p class="small">Поддръжка: <strong class={['num', account.balance - account.fundBalance < 0 && 'due']}>{formatEur(account.balance - account.fundBalance, { sign: true })}</strong> · Фонд „Ремонт“: <strong class={['num', account.fundBalance < 0 && 'due']}>{formatEur(account.fundBalance, { sign: true })}</strong></p>{/if}
 	{#if unit.exempt}<p class="muted small">{unit.exempt.reason}. Не плаща вноски; делът му се поема от останалите.</p>{/if}
 	{#if annual.state !== 'none'}
 		<p class={['annual', annual.state]}>{ANNUAL_TEXT[annual.state]} ({annual.year}): {formatEur(annual.paid)} от {formatEur(annual.expected)}{annual.state === 'pending' ? `, срок ${dateBg(annual.due)}` : ''}</p>
@@ -72,7 +76,7 @@
 		<ul class="pays">
 			{#each payments as p (p.id)}
 				<li class={[p.reversed && 'off']}>
-					<span>№ {p.receipt}, {dateBg(p.date)}, {p.method === 'cash' ? 'в брой' : 'по банка'}{#if p.reversed} (сторнирано){/if}</span>
+					<span>№ {p.receipt}, {dateBg(p.date)}, {p.method === 'cash' ? 'в брой' : 'по банка'}{p.forFund ? ', за фонда' : ''}{#if p.reversed} (сторнирано){/if}</span>
 					<span class="num">{formatEur(p.amount, { sign: true })}</span>
 				</li>
 			{/each}

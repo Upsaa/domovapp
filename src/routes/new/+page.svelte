@@ -4,15 +4,20 @@
 	import { formatEur, parseEur } from '#lib/core/money.ts';
 	import { isMonth, monthOf } from '#lib/core/months.ts';
 	import { newId } from '#lib/core/ops.ts';
-	import { MIN_WAGE, setupOps, toEntries, type BuildingInput } from '#lib/core/setup.ts';
-	import type { FundMethod, Settings } from '#lib/core/types.ts';
+	import { legalMinimum } from '#lib/core/ledger.ts';
+	import { DEFAULT_CATEGORIES, lawful, LIVING_KINDS, MIN_WAGE, setupOps, toEntries, type BuildingInput } from '#lib/core/setup.ts';
+	import type { Category, FundMethod, Method, Settings, UnitKind } from '#lib/core/types.ts';
 	import { createBook } from '#lib/store/book.svelte.ts';
 	import Brand from '#lib/ui/Brand.svelte';
-	import { FUND, MONTH_NAMES } from '#lib/ui/labels.ts';
+	import KindPicker from '#lib/ui/KindPicker.svelte';
+	import { COLLECT, FUND, METHOD, MONTH_NAMES, parseFloors } from '#lib/ui/labels.ts';
+
+	const EXTRA: Array<[UnitKind, string]> = [['garage', 'Гаражи'], ['parking', 'Паркоместа'], ['storage', 'Мазета'], ['shop', 'Магазини']];
+	const noExtra = (): Partial<Record<UnitKind, number>> => ({ garage: 0, parking: 0, storage: 0, shop: 0 });
 
 	let name = $state('');
 	let address = $state('');
-	let buildings = $state<BuildingInput[]>([{ name: 'Блок 1', entrances: [{ name: 'А', from: 1, to: 20, floors: 5, firstFloor: 1 }] }]);
+	let buildings = $state<BuildingInput[]>([{ name: 'Блок 1', entrances: [{ name: 'А', from: 1, to: 20, floors: 5, firstFloor: 1, extra: noExtra() }] }]);
 	let startMonth = $state(monthOf(new Date()));
 	let openingCash = $state('0');
 	let fundMethod = $state<FundMethod>('off');
@@ -24,19 +29,36 @@
 	let annualEmpty = $state('35,00');
 	let dueMonth = $state(6);
 	let onSale = $state<'keep' | 'reset'>('keep');
+	// Правила за делене: по закона или както са решили собствениците (RG-34).
+	interface Rule {
+		name: string;
+		method: Method;
+		kinds: UnitKind[] | undefined;
+		floors: string;
+	}
+	let byLaw = $state(true);
+	let decision = $state('');
+	let rules = $state<Rule[]>(DEFAULT_CATEGORIES.map((c) => ({ name: c.name, method: c.method, kinds: c.method === 'idealParts' ? undefined : LIVING_KINDS, floors: '' })));
+	let collect = $state<'included' | 'separate'>('included');
+	let fundOpening = $state('');
+	let fundKinds = $state<UnitKind[] | undefined>(LIVING_KINDS);
+	let annualKinds = $state<UnitKind[] | undefined>(LIVING_KINDS);
 	let error = $state('');
 	let saving = $state(false);
 
-	const total = $derived(buildings.reduce((s, b) => s + b.entrances.reduce((t, e) => t + Math.max(0, e.to - e.from + 1), 0), 0));
-	const legalMin = Math.round(MIN_WAGE['2026'] / 100);
+	const extras = (e: BuildingInput['entrances'][number]) => Object.values(e.extra ?? {}).reduce((s, n) => s + (n || 0), 0);
+	const total = $derived(buildings.reduce((s, b) => s + b.entrances.reduce((t, e) => t + Math.max(0, e.to - e.from + 1) + extras(e), 0), 0));
+	/** Видовете, които ще ги има — за да се избере кой какво плаща. */
+	const kinds = $derived<UnitKind[]>(['apartment', ...EXTRA.map(([k]) => k).filter((k) => buildings.some((b) => b.entrances.some((e) => (e.extra?.[k] ?? 0) > 0)))]);
+	const year = $derived(startMonth.slice(0, 4) in MIN_WAGE ? startMonth.slice(0, 4) : Object.keys(MIN_WAGE).sort().at(-1)!);
 
 	function addEntrance(b: BuildingInput) {
 		const last = b.entrances.at(-1);
 		const from = last ? last.to + 1 : 1;
-		b.entrances.push({ name: String.fromCharCode(1040 + b.entrances.length), from, to: from + (last ? last.to - last.from : 19), floors: last?.floors ?? 5, firstFloor: 1 });
+		b.entrances.push({ name: String.fromCharCode(1040 + b.entrances.length), from, to: from + (last ? last.to - last.from : 19), floors: last?.floors ?? 5, firstFloor: 1, extra: noExtra() });
 	}
 	function addBuilding() {
-		buildings.push({ name: `Блок ${buildings.length + 1}`, entrances: [{ name: 'А', from: 1, to: 20, floors: 5, firstFloor: 1 }] });
+		buildings.push({ name: `Блок ${buildings.length + 1}`, entrances: [{ name: 'А', from: 1, to: 20, floors: 5, firstFloor: 1, extra: noExtra() }] });
 	}
 
 	async function create(e: SubmitEvent) {
@@ -49,16 +71,28 @@
 		for (const b of buildings) for (const en of b.entrances) if (en.to < en.from) return (error = `Вход „${en.name}“: последният номер е по-малък от първия.`);
 		let cash = 0;
 		let amount = 0;
+		let opening = 0;
 		let annual: Settings['annual'];
+		const categories: Array<Omit<Category, 'id'>> = [];
+		for (const r of rules) {
+			const floors = parseFloors(r.floors);
+			if (!r.name.trim()) return (error = 'Има категория без име.');
+			if (!floors) return (error = `„${r.name}“: етажите се пишат с числа, напр. 1.`);
+			const c: Omit<Category, 'id'> = { name: r.name.trim(), method: r.method, onlyKinds: $state.snapshot(r.kinds), exceptFloors: floors.length ? floors : undefined };
+			const law = lawful(c);
+			categories.push(byLaw ? law : { ...c, decision: c.method !== law.method || c.exceptFloors ? decision.trim() || undefined : undefined });
+		}
 		try {
 			cash = parseEur(openingCash || '0');
 			amount = fundMethod === 'fixed' || fundMethod === 'idealParts' ? parseEur(fundAmount) : 0;
-			if (annualOn) annual = { occupied: parseEur(annualOccupied || '0'), empty: parseEur(annualEmpty || '0'), dueMonth };
+			opening = fundMethod === 'off' ? 0 : parseEur(fundOpening || '0');
+			if (annualOn) annual = { occupied: parseEur(annualOccupied || '0'), empty: parseEur(annualEmpty || '0'), dueMonth, onlyKinds: $state.snapshot(annualKinds) };
 		} catch (err) {
 			return (error = (err as Error).message);
 		}
 		const holders = cashier ? [{ id: 'main', name: 'Домоуправител' }, { id: 'k', name: 'Касиер' }] : undefined;
 		if ((fundMethod === 'fixed' || fundMethod === 'idealParts') && amount <= 0) return (error = 'Въведете сумата за фонд „Ремонт“.');
+		if (opening < 0) return (error = 'Събраното във фонда не може да е отрицателно.');
 		saving = true;
 		const items = setupOps({
 			settings: {
@@ -66,16 +100,22 @@
 				address: address.trim() || undefined,
 				startMonth,
 				openingCash: cash,
-				fund: { method: fundMethod, amount },
+				fund: fundMethod === 'off' ? { method: 'off', amount: 0 } : { method: fundMethod, amount, collect, opening: opening || undefined, onlyKinds: $state.snapshot(fundKinds) },
 				minWage: { ...MIN_WAGE },
 				holders,
 				openingHolder: cashier && openingAtCashier ? 'k' : undefined,
 				annual,
 				onSale
 			},
-			buildings: $state.snapshot(buildings)
+			buildings: $state.snapshot(buildings),
+			categories
 		});
-		await createBook(newId('es'), name.trim(), toEntries(items));
+		try {
+			await createBook(newId('es'), name.trim(), toEntries(items));
+		} catch {
+			saving = false;
+			return (error = 'Записът не успя. Браузърът може да е в частен режим или без свободно място.');
+		}
 		goto(resolve('/app/units'));
 	}
 </script>
@@ -98,7 +138,7 @@
 
 		<section class="card stack">
 			<h2>2. Сгради, входове и имоти</h2>
-			<p class="muted small">Номерата на имотите се създават наведнъж. Магазини, гаражи и отделни имоти се добавят и редактират после в „Имоти“.</p>
+			<p class="muted small">Номерата на имотите се създават наведнъж. Гаражите, паркоместата, мазетата и магазините се създават като Г1, П1, С1, М1. После в „Имоти“ ги свързвате със собственика им.</p>
 			{#each buildings as b, bi (bi)}
 				<div class="bld stack">
 					<div class="spread">
@@ -107,7 +147,7 @@
 					</div>
 					<div class="tbl-wrap">
 						<table class="tbl">
-							<thead><tr><th>Вход</th><th>От №</th><th>До №</th><th>Етажи</th><th>Първи етаж</th><th class="r">Имоти</th><th></th></tr></thead>
+							<thead><tr><th>Вход</th><th>От №</th><th>До №</th><th>Етажи</th><th>Първи етаж</th>{#each EXTRA as [k, l] (k)}<th>{l}</th>{/each}<th class="r">Общо</th><th></th></tr></thead>
 							<tbody>
 								{#each b.entrances as en, ei (ei)}
 									<tr>
@@ -116,7 +156,8 @@
 										<td><input class="inp w5" type="number" min="1" bind:value={en.to} aria-label="До номер" /></td>
 										<td><input class="inp w4" type="number" min="1" max="60" bind:value={en.floors} aria-label="Етажи" /></td>
 										<td><input class="inp w4" type="number" min="-3" max="60" bind:value={en.firstFloor} aria-label="Първи етаж" /></td>
-										<td class="r">{Math.max(0, en.to - en.from + 1)}</td>
+										{#each EXTRA as [k, l] (k)}<td><input class="inp w4" type="number" min="0" max="200" bind:value={en.extra![k]} aria-label={l} /></td>{/each}
+										<td class="r">{Math.max(0, en.to - en.from + 1) + extras(en)}</td>
 										<td>{#if b.entrances.length > 1}<button type="button" class="btn small" onclick={() => b.entrances.splice(ei, 1)}>Махни</button>{/if}</td>
 									</tr>
 								{/each}
@@ -139,9 +180,38 @@
 		</section>
 
 		<section class="card stack">
-			<h2>4. Фонд „Ремонт“</h2>
+			<h2>4. Как се делят разходите</h2>
+			<label class="check"><input type="radio" name="law" value={true} bind:group={byLaw} /> По закона: поддръжката на брой хора, ремонтите по идеални части</label>
+			<label class="check"><input type="radio" name="law" value={false} bind:group={byLaw} /> Както са решили собствениците</label>
+			<div class="tbl-wrap">
+				<table class="tbl">
+					<thead><tr><th>Категория</th><th>Как се дели</th>{#if kinds.length > 1}<th>Кой плаща</th>{/if}{#if !byLaw}<th>Етажи, които не плащат</th>{/if}<th></th></tr></thead>
+					<tbody>
+						{#each rules as r, i (i)}
+							<tr>
+								<td><input class="inp w12" bind:value={r.name} aria-label="Категория" /></td>
+								<td>{#if byLaw}{METHOD[lawful({ name: '', method: r.method }).method]}{:else}<select class="inp" bind:value={r.method} aria-label="Как се дели {r.name}">{#each Object.entries(METHOD) as [k, l] (k)}<option value={k}>{l}</option>{/each}</select>{/if}</td>
+								{#if kinds.length > 1}<td><KindPicker {kinds} bind:value={r.kinds} label="Кой плаща {r.name}" /></td>{/if}
+								{#if !byLaw}<td><input class="inp w6" bind:value={r.floors} placeholder="напр. 1" aria-label="Етажи, които не плащат {r.name}" /></td>{/if}
+								<td><button type="button" class="btn small" onclick={() => rules.splice(i, 1)}>Махни</button></td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+			<div><button type="button" class="btn small" onclick={() => rules.push({ name: '', method: byLaw ? 'perResident' : 'equal', kinds: LIVING_KINDS, floors: '' })}>+ Категория</button></div>
+			{#if byLaw}
+				<p class="muted small">ЗУЕС чл. 51 и чл. 48. Децата под 6 г. не се броят, празен имот е 1 човек. Законът не прави разлика по етажи.</p>
+			{:else}
+				<label class="field">Решение на общото събрание (по желание)<input bind:value={decision} placeholder="№ 3 от 12.01.2027" /></label>
+				<p class="muted small">Друг начин на делене иска решение на общото събрание (чл. 51, ал. 9). Пример: токът на асансьора е по равно на имот, без етаж 1.</p>
+			{/if}
+		</section>
+
+		<section class="card stack">
+			<h2>5. Фонд „Ремонт“</h2>
 			{#each Object.entries(FUND) as [id, label] (id)}
-				<label class="check"><input type="radio" name="fund" value={id} bind:group={fundMethod} /> {label}{id === 'legalMin' ? ` (${formatEur(legalMin)} на имот за 2026)` : ''}</label>
+				<label class="check"><input type="radio" name="fund" value={id} bind:group={fundMethod} /> {label}{id === 'legalMin' ? ` (${formatEur(legalMinimum(MIN_WAGE[year]))} на месец за ${year})` : ''}</label>
 			{/each}
 			{#if fundMethod === 'fixed'}
 				<label class="field w-200">Сума на имот на месец (€)<input inputmode="decimal" bind:value={fundAmount} placeholder="6,20" /></label>
@@ -149,11 +219,19 @@
 				<label class="field w-200">Обща сума на месец (€)<input inputmode="decimal" bind:value={fundAmount} placeholder="150,00" /></label>
 				<p class="muted small">Идеалните части на всеки имот се въвеждат в „Имоти“.</p>
 			{/if}
-			<p class="muted small">Освободените имоти не плащат и фонда.</p>
+			{#if fundMethod !== 'off'}
+				<h3>Как се събира</h3>
+				{#each Object.entries(COLLECT) as [id, label] (id)}
+					<label class="check"><input type="radio" name="collect" value={id} bind:group={collect} /> {label}</label>
+				{/each}
+				{#if kinds.length > 1}<div class="row"><span class="muted small">Плащат го:</span><KindPicker {kinds} bind:value={fundKinds} label="Кои имоти плащат фонда" /></div>{/if}
+				<label class="field w-200">Вече събрано във фонда (€)<input inputmode="decimal" bind:value={fundOpening} placeholder="0,00" /></label>
+				<p class="muted small">Тази сума е част от парите в касата към началото. Освободените имоти не плащат и фонда.</p>
+			{/if}
 		</section>
 
 		<section class="card stack">
-			<h2>5. Пари и вноски</h2>
+			<h2>6. Пари и вноски</h2>
 			<h3>У кого са парите</h3>
 			<label class="check"><input type="radio" name="holders" value={false} bind:group={cashier} /> У домоуправителя</label>
 			<label class="check"><input type="radio" name="holders" value={true} bind:group={cashier} /> У домоуправителя и у касиер</label>
@@ -172,6 +250,7 @@
 						<select bind:value={dueMonth}>{#each MONTH_NAMES.slice(1) as m, i (i)}<option value={i + 1}>{m}</option>{/each}</select>
 					</label>
 				</div>
+				{#if kinds.length > 1}<div class="row"><span class="muted small">Дължат я:</span><KindPicker {kinds} bind:value={annualKinds} label="Кои имоти дължат годишна вноска" /></div>{/if}
 				<p class="muted small">Вноската е очаквана сума, не дълг. Всичко внесено през годината се брои към нея. След срока до имотите, които не са я внесли, се появява знак. Червено става само имот с дълг. Освободените не я дължат.</p>
 			{/if}
 
@@ -190,7 +269,7 @@
 		color: var(--primary);
 	}
 	.narrow {
-		max-width: 860px;
+		max-width: 1040px;
 	}
 	.top {
 		margin-bottom: 18px;
@@ -203,6 +282,10 @@
 		margin: 6px 0 0;
 		font-size: 15px;
 	}
+	.bld .tbl th,
+	.bld .tbl td {
+		padding-inline: 6px;
+	}
 	.bld {
 		border: 1px solid var(--line);
 		border-radius: var(--radius-md);
@@ -213,10 +296,13 @@
 		max-width: 320px;
 	}
 	.w4 {
-		width: 70px;
+		width: 62px;
+	}
+	.w12 {
+		width: 200px;
 	}
 	.w5 {
-		width: 90px;
+		width: 72px;
 	}
 	.w6 {
 		width: 80px;

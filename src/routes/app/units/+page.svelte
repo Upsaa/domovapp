@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
 	import { newId } from '#lib/core/ops.ts';
 	import { newUnit } from '#lib/core/setup.ts';
@@ -35,6 +36,7 @@
 		else msg = text;
 	}
 
+	const locked = $derived(book.closures.length > 0);
 	const num = (v: string) => Number(v.replace(',', '.').replace(/\s/g, ''));
 
 	function setField(u: Unit, field: 'residents' | 'kidsUnder6' | 'pets' | 'idealPart' | 'opening', raw: string) {
@@ -101,7 +103,7 @@
 		</div>
 	</div>
 
-	<p class="muted small">Числата се запазват веднага щом напуснете полето. „Пренесено“: плюс, ако имотът е платил напред; минус, ако дължи от преди началото.</p>
+	<p class="muted small">Числата се запазват веднага щом напуснете полето. Номерът отваря сметката на имота; там се свързват гараж и апартамент на един собственик. „Пренесено“: плюс, ако имотът е платил напред; минус, ако дължи от преди началото.{locked ? ' Заключено е, защото има приключен месец.' : ''}</p>
 	{#each idealSums as b (b.name)}
 		{#if b.sum > 0 && Math.abs(b.sum - 100) > 0.05}<p class="notice warn">{b.name}: сборът на идеалните части е {b.sum.toLocaleString('bg-BG')} %, а трябва да е 100 %.</p>{/if}
 	{/each}
@@ -170,7 +172,7 @@
 			<tbody>
 				{#each rows as u (u.id)}
 					<tr>
-						<td><strong>{u.number}</strong>{#if u.exempt} <span class="badge grey">освободен</span>{/if}{#if u.occupancy !== 'occupied'} <span class="badge grey">{OCCUPANCY[u.occupancy].toLowerCase()}</span>{/if}</td>
+						<td><a class="no" href="{resolve('/app/unit')}?id={u.id}">{u.number}</a>{#if u.exempt} <span class="badge grey">освободен</span>{/if}{#if u.occupancy !== 'occupied'} <span class="badge grey">{OCCUPANCY[u.occupancy].toLowerCase()}</span>{/if}</td>
 						{#if book.entrances.length > 1}<td>{entranceName.get(u.entranceId)}</td>{/if}
 						<td>{u.floor}</td>
 						<td>{KIND[u.kind]}</td>
@@ -178,7 +180,7 @@
 						<td><input class="inp n" inputmode="numeric" value={u.kidsUnder6} onchange={(e) => setField(u, 'kidsUnder6', e.currentTarget.value)} aria-label="Деца {u.number}" /></td>
 						<td><input class="inp n" inputmode="numeric" value={u.pets} onchange={(e) => setField(u, 'pets', e.currentTarget.value)} aria-label="Животни {u.number}" /></td>
 						<td><input class="inp m" inputmode="decimal" value={u.idealPart?.toLocaleString('bg-BG') ?? ''} onchange={(e) => setField(u, 'idealPart', e.currentTarget.value)} aria-label="Идеални части {u.number}" /></td>
-						<td><input class="inp m" inputmode="decimal" value={u.opening ? (u.opening / 100).toLocaleString('bg-BG', { minimumFractionDigits: 2 }) : ''} onchange={(e) => setField(u, 'opening', e.currentTarget.value)} aria-label="Пренесено {u.number}" /></td>
+						<td><input class="inp m" inputmode="decimal" value={u.opening ? (u.opening / 100).toLocaleString('bg-BG', { minimumFractionDigits: 2 }) : ''} disabled={locked} onchange={(e) => setField(u, 'opening', e.currentTarget.value)} aria-label="Пренесено {u.number}" /></td>
 						<td class={['r', 'num', s.accounts.get(u.id)?.status === 'owes' ? 'due' : 'ok']}>{STATUS_SIGN[s.accounts.get(u.id)?.status ?? 'paid']} {formatEur(s.accounts.get(u.id)?.balance ?? 0)}</td>
 						<td><button class="btn small" onclick={() => (editing = $state.snapshot(u) as Unit)}>Още</button></td>
 					</tr>
@@ -189,6 +191,10 @@
 </div>
 
 <style>
+	.no {
+		font-weight: 700;
+		color: var(--primary);
+	}
 	h2 {
 		margin: 0;
 		font-size: 18px;

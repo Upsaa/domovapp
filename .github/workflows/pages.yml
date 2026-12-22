@@ -29,7 +29,8 @@ jobs:
       - run: npm run check
       - run: npm run build
         env:
-          BASE_PATH: /${{ github.event.repository.name }}
+          # Със собствен домейн (променлива DOMAIN в Settings → Variables) сайтът е в корена.
+          BASE_PATH: ${{ !vars.DOMAIN && format('/{0}', github.event.repository.name) || '' }}
       - if: github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v4
         with:

@@ -14,6 +14,8 @@ export default defineConfig({
 			// Статичен сайт: работи на GitHub Pages, на всеки хостинг и офлайн.
 			adapter: adapter({ fallback: '404.html' }),
 			// В GitHub Pages сайтът живее под /domovapp; локално е в корена.
+			// На 10 минути проверява за нова версия и предлага обновяване.
+			version: { pollInterval: 600_000 },
 			paths: { base: (process.env.BASE_PATH ?? '') as '' | `/${string}` }
 		})
 	],

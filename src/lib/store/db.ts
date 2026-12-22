@@ -13,7 +13,12 @@ export interface StoredBook {
 	lastBackup?: string;
 	/** Брой записи към последния архив — за напомнянето (EF-12). */
 	backupEntries?: number;
+	/** Расте с всеки запис. Така два раздела не си презаписват данните. */
+	rev?: number;
 }
+
+/** Книгата е променена другаде (друг раздел) след последното зареждане. */
+export class ConflictError extends Error {}
 
 const DB = 'domovapp';
 const STORE = 'books';
@@ -42,7 +47,55 @@ async function tx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBReq
 
 export const listBooks = () => tx<StoredBook[]>('readonly', (s) => s.getAll() as IDBRequest<StoredBook[]>);
 export const getBook = (id: string) => tx<StoredBook | undefined>('readonly', (s) => s.get(id) as IDBRequest<StoredBook | undefined>);
-export const saveBook = (b: StoredBook) => tx('readwrite', (s) => s.put(plain(b)));
+
+/**
+ * Записва книгата. expected е номерът на версията, върху която е направена промяната:
+ * ако в базата има друга, не записва нищо. Четенето и записът са в една транзакция.
+ * Без expected заменя каквото има (нова книга, възстановяване от архив).
+ */
+export async function saveBook(b: StoredBook, expected?: number): Promise<StoredBook> {
+	const db = await open();
+	const saved = await new Promise<StoredBook>((resolve, reject) => {
+		const t = db.transaction(STORE, 'readwrite');
+		const s = t.objectStore(STORE);
+		let next: StoredBook;
+		let error: unknown;
+		const get = s.get(b.id) as IDBRequest<StoredBook | undefined>;
+		get.onsuccess = () => {
+			const rev = get.result?.rev ?? 0;
+			try {
+				if (expected !== undefined && (!get.result || rev !== expected)) throw new ConflictError();
+				next = { ...plain(b), rev: rev + 1 };
+				s.put(next);
+			} catch (e) {
+				error = e;
+				t.abort();
+			}
+		};
+		t.oncomplete = () => resolve(next);
+		t.onabort = t.onerror = () => reject(error ?? t.error ?? new Error('Записът не успя'));
+	}).finally(() => db.close());
+	announce(b.id);
+	return saved;
+}
+
+const CHANNEL = 'domovapp';
+
+/** Казва на другите отворени раздели, че книгата е променена. */
+function announce(id: string) {
+	if (typeof BroadcastChannel === 'undefined') return;
+	const c = new BroadcastChannel(CHANNEL);
+	c.postMessage(id);
+	c.close();
+}
+
+/** Извиква fn, когато друг раздел запише книга. Връща функция за спиране. */
+export function onOtherTab(fn: (id: string) => void): () => void {
+	if (typeof BroadcastChannel === 'undefined') return () => {};
+	const c = new BroadcastChannel(CHANNEL);
+	c.onmessage = (e) => fn(e.data as string);
+	return () => c.close();
+}
 export const deleteBook = (id: string) => tx('readwrite', (s) => s.delete(id));
 
 /** Обикновено копие, без прокси обекти — за запис в IndexedDB. */

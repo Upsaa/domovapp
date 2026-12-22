@@ -1,18 +1,20 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { asset, resolve } from '$app/paths';
-	import { accounts, allCharges, cashOnHand, fundBalance } from '#lib/core/ledger.ts';
+	import { accounts, cashOnHand, chargesNow, fundState } from '#lib/core/ledger.ts';
 	import { formatEur } from '#lib/core/money.ts';
 	import { monthLabel } from '#lib/core/months.ts';
 	import { newId } from '#lib/core/ops.ts';
 	import { toEntries } from '#lib/core/setup.ts';
-	import { importBook, previewMonth, type ImportResult, type Level } from '#lib/import/importer.ts';
+	import { importBook, TEMPLATE_VERSION, type ImportResult, type Level } from '#lib/import/importer.ts';
 	import prompt from '#lib/import/prompt.txt?raw';
 	import { readXlsx } from '#lib/import/xlsx.ts';
 	import { createBook } from '#lib/store/book.svelte.ts';
 	import Brand from '#lib/ui/Brand.svelte';
 	import { STATUS_SIGN, STATUS_TEXT, todayIso } from '#lib/ui/labels.ts';
 
+	const TEMPLATE = `shablon/domovapp-shablon-v${TEMPLATE_VERSION}.xlsx` as const;
+	const EXAMPLE = `shablon/domovapp-primer-v${TEMPLATE_VERSION}.xlsx` as const;
 	const SHOW = 20;
 	const LEVELS: Array<{ id: Level; title: string; css: string }> = [
 		{ id: 'error', title: 'За поправяне', css: 'notice err' },
@@ -34,16 +36,15 @@
 	const view = $derived.by(() => {
 		const book = result?.book;
 		if (!book) return null;
-		const month = previewMonth(book, todayIso());
-		const charges = allCharges(book, month);
-		const byUnit = accounts(book, charges);
+		const month = [todayIso().slice(0, 7), book.settings.startMonth].sort()[1];
+		const byUnit = accounts(book, chargesNow(book));
 		const entrance = new Map(book.entrances.map((e) => [e.id, e.name]));
 		return {
 			book,
 			month,
 			many: book.entrances.length > 1,
 			cash: cashOnHand(book),
-			fund: book.settings.fund.method === 'off' ? null : fundBalance(book, charges),
+			fund: book.settings.fund.method === 'off' ? null : fundState(book, byUnit).inHand,
 			spent: book.expenses.reduce((s, e) => s + e.amount, 0),
 			paid: book.payments.reduce((s, p) => s + p.amount, 0),
 			rows: book.units.map((u) => ({ u, a: byUnit.get(u.id)!, entrance: entrance.get(u.entranceId) }))
@@ -112,8 +113,8 @@
 			<h2>1. Попълнете шаблона</h2>
 			<p class="muted small">За начало стигат листовете „Сграда“, „Входове“ и „Обекти“. Разходите и плащанията може да ги добавите във файла или после в Domovapp.</p>
 			<div class="row">
-				<a class="btn primary" href={asset('shablon/domovapp-shablon-v0.2.xlsx')} download>Изтегли шаблона</a>
-				<a class="btn" href={asset('shablon/domovapp-primer-v0.2.xlsx')} download>Попълнен пример</a>
+				<a class="btn primary" href={asset(TEMPLATE)} download>Изтегли шаблона</a>
+				<a class="btn" href={asset(EXAMPLE)} download>Попълнен пример</a>
 			</div>
 			<details>
 				<summary>Нека AI го попълни от старите ви файлове</summary>

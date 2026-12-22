@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { annualSummary, checks, type Status } from '#lib/core/ledger.ts';
+	import { annualSummary, checks, wages, type Status } from '#lib/core/ledger.ts';
 	import { holdersOf } from '#lib/core/ops.ts';
 	import { dateBg, todayIso } from '#lib/ui/labels.ts';
 	import { formatEur } from '#lib/core/money.ts';
@@ -13,6 +13,8 @@
 	const book = $derived(store.book!);
 	const s = $derived(store.sum!);
 	const issues = $derived(checks(book));
+	const year = new Date().getFullYear();
+	const wageMissing = $derived(book.settings.fund.method === 'legalMin' && !wages(book)[String(year)]);
 	let filter = $state<'all' | Status>('all');
 	let selected = $state<string | null>(null);
 	let entrance = $state<string>('all');
@@ -30,6 +32,10 @@
 		<span>Начало: проверете имотите (живущи, идеални части, освободени), после въведете сметките на месеца и плащанията.</span>
 		<span class="row"><a class="btn small" href={resolve('/app/units')}>Имоти</a><a class="btn small primary" href={resolve('/app/expenses')}>Сметки на месеца</a></span>
 	</section>
+{/if}
+
+{#if wageMissing}
+	<p class="notice warn">Няма минимална заплата за {year} г. и вноската за фонда е по старата. <a href={resolve('/app/settings')}>Въведете я в „Настройки“</a></p>
 {/if}
 
 <div class="grid">
@@ -50,7 +56,7 @@
 				<p class="label">В касата</p>
 				<p class="big num">{formatEur(s.cash)}</p>
 				{#if holders.length > 1}<p class="hint">{#each holders as h, i (h.id)}{i ? ' · ' : ''}{h.name}: {formatEur(s.cashByHolder.get(h.id) ?? 0)}{/each}</p>{/if}
-				{#if book.settings.fund.method !== 'off'}<p class="hint">Фонд „Ремонт“ (начислен): {formatEur(s.fund)}</p>{/if}
+				{#if book.settings.fund.method !== 'off'}<p class="hint">Във фонд „Ремонт“: {formatEur(s.fund.inHand)}{s.fund.missing ? ` · дължат се още ${formatEur(s.fund.missing)}` : ''}</p>{/if}
 				{#if s.cash < 0}<p class="hint">На минус е, защото платилите са {s.share.paidPct}% от имотите.</p>{/if}
 			</section>
 			<section class="card">

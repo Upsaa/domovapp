@@ -18,7 +18,7 @@
 	--radius-md: 14px;
 	--radius-sm: 10px;
 
-	font-family: 'Onest', system-ui, sans-serif;
+	font-family: 'Onest Variable', system-ui, sans-serif;
 	color: var(--ink);
 	background: var(--bg);
 	-webkit-font-smoothing: antialiased;
@@ -188,6 +188,7 @@ table.tbl {
 .tbl td.r,
 .tbl th.r {
 	text-align: right;
+	white-space: nowrap;
 	font-variant-numeric: tabular-nums;
 }
 .tbl tr.off td {
@@ -229,6 +230,23 @@ table.tbl {
 .badge.grey {
 	background: var(--off);
 	color: var(--muted);
+}
+
+fieldset {
+	border: 0;
+	margin: 0;
+	padding: 0;
+	min-width: 0;
+}
+
+/* Печат само на един елемент — виж ui/print.ts */
+@media print {
+	body.printing > :not(#print) {
+		display: none !important;
+	}
+	body.printing {
+		background: #fff;
+	}
 }
 
 @media (prefers-reduced-motion: reduce) {

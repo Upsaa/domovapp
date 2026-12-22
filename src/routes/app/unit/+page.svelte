@@ -7,6 +7,7 @@
 	import type { OwnerChange, Unit } from '#lib/core/types.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import AccountPanel from '#lib/ui/AccountPanel.svelte';
+	import OwnerPanel from '#lib/ui/OwnerPanel.svelte';
 	import { dateBg, KIND, OCCUPANCY, todayIso } from '#lib/ui/labels.ts';
 
 	const book = $derived(store.book!);
@@ -19,6 +20,28 @@
 	const mode = $derived(book.settings.onSale ?? 'keep');
 	const balance = $derived(unit ? (s.accounts.get(unit.id)?.balance ?? 0) : 0);
 	const changes = $derived(unit ? book.ownerChanges.filter((o) => o.unitId === unit.id).sort((a, b) => b.date.localeCompare(a.date)) : []);
+
+	// Имоти на същия собственик (RG-33)
+	const label = (u: Unit) => `${u.number}${book.entrances.length > 1 ? ` (вх. ${book.entrances.find((e) => e.id === u.entranceId)?.name})` : ''}`;
+	const same = $derived(unit?.owner ? book.units.filter((u) => u.owner === unit.owner && u.id !== unit.id) : []);
+	const free = $derived(book.units.filter((u) => u.id !== unit?.id && !same.some((x) => x.id === u.id)));
+	let addId = $state('');
+	let groupErr = $state('');
+	async function link(ids: string[], owner: string | undefined, text: string) {
+		groupErr = '';
+		const items = ids.map((uid) => ({ op: { t: 'put', c: 'units', r: { ...$state.snapshot(book.units.find((u) => u.id === uid)!), owner } } as Op, text }));
+		groupErr = (await store.run(items)) ?? '';
+	}
+	async function addToOwner() {
+		const other = book.units.find((u) => u.id === addId);
+		if (!unit || !other) return;
+		// Ако другият имот вече е в група, двете групи стават една.
+		const owner = unit.owner ?? other.owner ?? newId('w');
+		const all = book.units.filter((u) => u.id === unit.id || u.id === other.id || (unit.owner && u.owner === unit.owner) || (other.owner && u.owner === other.owner));
+		await link(all.filter((u) => u.owner !== owner).map((u) => u.id), owner, `Имоти ${all.map(label).join(', ')}: общ собственик`);
+		addId = '';
+	}
+	const leaveOwner = (u: Unit) => link([u.id], undefined, `Имот ${label(u)}: вече е отделно от другите имоти на собственика`);
 
 	// Смяна на собственика (RG-24)
 	let saleOpen = $state(false);
@@ -34,16 +57,18 @@
 		e.preventDefault();
 		if (!unit) return;
 		err = msg = '';
-		const r: OwnerChange = { id: newId('o'), unitId: unit.id, date: saleDate, mode, balance, formerName: formerName.trim() || undefined, note: saleNote.trim() || undefined };
+		const r: OwnerChange = { id: newId('o'), unitId: unit.id, date: saleDate, mode, balance, fundPart: s.accounts.get(unit.id)?.fundBalance || undefined, formerName: formerName.trim() || undefined, note: saleNote.trim() || undefined };
 		const items: Array<{ op: Op; text: string }> = [
 			{
 				op: { t: 'put', c: 'ownerChanges', r },
 				text: `Смяна на собственика на имот ${unit.number}: ${mode === 'keep' ? 'сметката остава към имота' : `сметката се нулира, ${formatEur(balance, { sign: true })} остават на бившия собственик`}`
 			}
 		];
-		if (newName.trim() || newPhone.trim()) {
-			const next: Unit = { ...$state.snapshot(unit), contact: { name: newName.trim() || undefined, phone: newPhone.trim() || undefined } };
-			items.push({ op: { t: 'put', c: 'units', r: next }, text: `Имот ${unit.number}: нов контакт` });
+		const contact = newName.trim() || newPhone.trim() ? { name: newName.trim() || undefined, phone: newPhone.trim() || undefined } : undefined;
+		if (contact || unit.owner) {
+			// Продаденият имот вече не е към другите имоти на стария собственик.
+			const next: Unit = { ...$state.snapshot(unit), owner: undefined, contact: contact ?? unit.contact };
+			items.push({ op: { t: 'put', c: 'units', r: next }, text: `Имот ${unit.number}: ${[contact && 'нов контакт', unit.owner && 'отделен от другите имоти на стария собственик'].filter(Boolean).join(', ')}` });
 		}
 		const res = await store.run(items);
 		if (res) return (err = res);
@@ -102,6 +127,21 @@
 			</div>
 		</section>
 	</div>
+
+	<section class="card stack mt">
+		<h2>Имоти на същия собственик</h2>
+		{#if same.length}
+			<OwnerPanel {book} accounts={s.accounts} charges={s.charges} unitId={unit.id} />
+			<div class="row"><span class="muted small">Отдели:</span>{#each [unit, ...same] as u (u.id)}<button class="btn small" onclick={() => leaveOwner(u)}>{label(u)}</button>{/each}</div>
+		{:else}
+			<p class="muted small">Ако собственикът има и гараж, мазе или друг имот, свържете ги. Сметката им е обща, а се вижда колко струва всеки и за какво.</p>
+		{/if}
+		{#if groupErr}<p class="notice err">{groupErr}</p>{/if}
+		<div class="row">
+			<select class="inp" bind:value={addId} aria-label="Имот на същия собственик"><option value="" disabled>Изберете имот</option>{#each free as u (u.id)}<option value={u.id}>{label(u)}, {KIND[u.kind].toLowerCase()}</option>{/each}</select>
+			<button class="btn small" disabled={!addId} onclick={addToOwner}>Свържи</button>
+		</div>
+	</section>
 
 	<section class="card stack mt">
 		<div class="spread">

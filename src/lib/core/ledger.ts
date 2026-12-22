@@ -1,8 +1,9 @@
 import { allocate } from './allocate.ts';
 import type { Cents } from './money.ts';
-import { monthOf, monthRange } from './months.ts';
+import { lastDayOf, monthOf, monthRange } from './months.ts';
 import { holderOrFirst, holdersOf } from './ops.ts';
 import type { Book, Category, Charge, Expense, Method, Month, OwnerChange, Scope, Unit } from './types.ts';
+import { MIN_WAGE } from './wage.ts';
 
 /** Тегло на имот по правило (RG-04). 0 значи, че не участва. */
 export function weightOf(unit: Unit, method: Method): number {
@@ -34,6 +35,7 @@ export function eligibleUnits(book: Book, expense: Expense, category: Category):
 			!u.exempt &&
 			inScope(book, u, expense.scope) &&
 			!u.excludedFrom?.includes(category.id) &&
+			!category.exceptFloors?.includes(u.floor) &&
 			(!category.onlyKinds?.length || category.onlyKinds.includes(u.kind)) &&
 			(!category.onlyUnits?.length || category.onlyUnits.includes(u.id))
 	);
@@ -55,20 +57,35 @@ function spread(
 
 /** Минималната работна заплата за годината или последната известна преди нея. */
 export function minWageFor(book: Book, year: number): Cents {
-	const years = Object.keys(book.settings.minWage).map(Number).filter((y) => y <= year).sort((a, b) => b - a);
-	return years.length ? book.settings.minWage[String(years[0])] : 0;
+	const all = wages(book);
+	const years = Object.keys(all).map(Number).filter((y) => y <= year).sort((a, b) => b - a);
+	return years.length ? all[String(years[0])] : 0;
+}
+
+/** МРЗ по години: вградената таблица, допълнена с въведеното в настройките. */
+export function wages(book: Book): Record<string, Cents> {
+	return { ...MIN_WAGE, ...book.settings.minWage };
+}
+
+/** Законовият минимум за фонда на имот на месец: 1% от МРЗ, закръглен нагоре („не по-малко от“). */
+export const legalMinimum = (wage: Cents): Cents => Math.ceil(wage / 100);
+
+/** Имотите, които плащат фонд „Ремонт“. */
+export function fundUnits(book: Book): Unit[] {
+	const kinds = book.settings.fund.onlyKinds;
+	return book.units.filter((u) => u.participates && !u.exempt && (!kinds?.length || kinds.includes(u.kind)));
 }
 
 /** Вноските за фонд „Ремонт“ за месец (RG-07). */
 export function fundCharges(book: Book, month: Month): Charge[] {
 	const { method, amount } = book.settings.fund;
-	const units = book.units.filter((u) => u.participates && !u.exempt);
+	const units = fundUnits(book);
 	const base = { month, source: 'fund' as const };
 	if (method === 'fixed' && amount > 0) {
 		return units.map((u) => ({ ...base, unitId: u.id, amount, weight: 1, totalWeight: units.length, base: amount * units.length }));
 	}
 	if (method === 'legalMin') {
-		const perUnit = Math.round(minWageFor(book, Number(month.slice(0, 4))) / 100);
+		const perUnit = legalMinimum(minWageFor(book, Number(month.slice(0, 4))));
 		if (perUnit <= 0) return [];
 		return units.map((u) => ({ ...base, unitId: u.id, amount: perUnit, weight: 1, totalWeight: units.length, base: perUnit * units.length }));
 	}
@@ -79,7 +96,7 @@ export function fundCharges(book: Book, month: Month): Charge[] {
 }
 
 /** Дяловете за месец: от приключването, ако е приключен (RG-15), иначе изчислени сега. */
-export function chargesForMonth(book: Book, month: Month): Charge[] {
+export function chargesForMonth(book: Book, month: Month, withFund = true): Charge[] {
 	const closed = book.closures.find((c) => c.month === month);
 	if (closed) return closed.charges;
 	const categories = new Map(book.categories.map((c) => [c.id, c]));
@@ -96,7 +113,7 @@ export function chargesForMonth(book: Book, month: Month): Charge[] {
 			})
 		);
 	}
-	out.push(...fundCharges(book, month));
+	if (withFund) out.push(...fundCharges(book, month));
 	return out;
 }
 
@@ -106,8 +123,14 @@ export function lastMonth(book: Book, today: Date = new Date()): Month {
 	return latest < book.settings.startMonth ? book.settings.startMonth : latest;
 }
 
-export function allCharges(book: Book, upTo: Month = lastMonth(book)): Charge[] {
-	return monthRange(book.settings.startMonth, upTo).flatMap((m) => chargesForMonth(book, m));
+/** Всички дялове до месец upTo. Фондът се начислява само до fundUpTo. */
+export function allCharges(book: Book, upTo: Month, fundUpTo: Month = upTo): Charge[] {
+	return monthRange(book.settings.startMonth, upTo).flatMap((m) => chargesForMonth(book, m, m <= fundUpTo));
+}
+
+/** Дяловете към днес. За месец, който не е започнал, фондът не се начислява (RG-36). */
+export function chargesNow(book: Book, today: Date = new Date()): Charge[] {
+	return allCharges(book, lastMonth(book, today), monthOf(today));
 }
 
 export type Status = 'paid' | 'owes' | 'exempt';
@@ -126,13 +149,50 @@ export interface Account {
 	/** Прехвърлено към бивши собственици при нулиране (RG-24): + поет дълг, − поет надплатен остатък. */
 	moved: Cents;
 	balance: Cents;
+	/** Когато фондът се събира отделно: внесено за фонда и сметката за фонда (част от balance). */
+	fundPaid: Cents;
+	fundBalance: Cents;
+	/** Според общата сметка на собственика (RG-33). */
 	status: Status;
 }
 
-export function accounts(book: Book, charges: Charge[] = allCharges(book)): Map<string, Account> {
+/** Сметката на един собственик: един имот или няколко, свързани с общ собственик (RG-33). */
+export interface OwnerAccount {
+	unitIds: string[];
+	balance: Cents;
+	/** Сметката без фонда и само за фонда — когато той се събира отделно. */
+	upkeep: Cents;
+	fund: Cents;
+	/** Колко дължи общо. */
+	owes: Cents;
+}
+
+export const fundIsSeparate = (book: Book) => book.settings.fund.method !== 'off' && book.settings.fund.collect === 'separate';
+
+export function ownerAccounts(book: Book, byUnit: Map<string, Account>): OwnerAccount[] {
+	const groups = new Map<string, OwnerAccount>();
+	const separate = fundIsSeparate(book);
+	for (const u of book.units) {
+		const a = byUnit.get(u.id);
+		if (!a) continue;
+		const k = u.owner ? `o:${u.owner}` : u.id;
+		const g = groups.get(k) ?? { unitIds: [], balance: 0, upkeep: 0, fund: 0, owes: 0 };
+		g.unitIds.push(u.id);
+		g.balance += a.balance;
+		g.fund += a.fundBalance;
+		groups.set(k, g);
+	}
+	for (const g of groups.values()) {
+		g.upkeep = g.balance - g.fund;
+		g.owes = separate ? Math.max(0, -g.upkeep) + Math.max(0, -g.fund) : Math.max(0, -g.balance);
+	}
+	return [...groups.values()];
+}
+
+export function accounts(book: Book, charges: Charge[] = chargesNow(book)): Map<string, Account> {
 	const out = new Map<string, Account>();
 	for (const u of book.units) {
-		out.set(u.id, { unitId: u.id, opening: u.opening, charged: 0, fund: 0, paid: 0, paidExpenses: 0, moved: 0, balance: 0, status: 'paid' });
+		out.set(u.id, { unitId: u.id, opening: u.opening, charged: 0, fund: 0, paid: 0, paidExpenses: 0, moved: 0, balance: 0, fundPaid: 0, fundBalance: 0, status: 'paid' });
 	}
 	for (const c of charges) {
 		const a = out.get(c.unitId);
@@ -142,7 +202,10 @@ export function accounts(book: Book, charges: Charge[] = allCharges(book)): Map<
 	}
 	for (const p of book.payments) {
 		const a = out.get(p.unitId);
-		if (a && !p.reversed) a.paid += p.amount;
+		if (a && !p.reversed) {
+			a.paid += p.amount;
+			if (p.forFund) a.fundPaid += p.amount;
+		}
 	}
 	for (const e of book.expenses) {
 		if (e.paid.from === 'unit') {
@@ -152,12 +215,24 @@ export function accounts(book: Book, charges: Charge[] = allCharges(book)): Map<
 	}
 	for (const o of book.ownerChanges) {
 		const a = out.get(o.unitId);
-		if (a && o.mode === 'reset') a.moved -= o.balance;
+		if (a && o.mode === 'reset') {
+			a.moved -= o.balance;
+			a.fundBalance -= o.fundPart ?? 0;
+		}
 	}
-	for (const u of book.units) {
-		const a = out.get(u.id)!;
+	const separate = fundIsSeparate(book);
+	for (const a of out.values()) {
 		a.balance = a.opening + a.paid + a.paidExpenses - a.charged - a.fund + a.moved;
-		a.status = a.balance < 0 ? 'owes' : u.exempt ? 'exempt' : 'paid';
+		a.fundBalance = separate ? a.fundBalance + a.fundPaid - a.fund : 0;
+	}
+	const units = new Map(book.units.map((u) => [u.id, u]));
+	for (const g of ownerAccounts(book, out)) {
+		for (const id of g.unitIds) {
+			const a = out.get(id)!;
+			const exempt = !!units.get(id)?.exempt;
+			// Освободен имот остава „Освободен“, ако дългът е от друг имот на същия собственик.
+			a.status = g.owes > 0 && !(exempt && a.balance >= 0) ? 'owes' : exempt ? 'exempt' : 'paid';
+		}
 	}
 	return out;
 }
@@ -202,11 +277,7 @@ export function formerAccounts(book: Book): FormerAccount[] {
 		.map((o) => ({ change: o, unit: book.units.find((u) => u.id === o.unitId), balance: o.settled ? 0 : o.balance }));
 }
 
-/** Последният ден на месеца: "2027-06-30". */
-function lastDay(year: number, month: number): string {
-	const d = new Date(Date.UTC(year, month, 0)).getUTCDate();
-	return `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-}
+const lastDay = (year: number, month: number) => lastDayOf(`${year}-${String(month).padStart(2, '0')}`);
 
 export type AnnualState = 'none' | 'paid' | 'pending' | 'late';
 
@@ -230,13 +301,15 @@ export function annualStatus(book: Book, unit: Unit, year: number, today: string
 	const a = book.settings.annual;
 	const due = lastDay(year, a?.dueMonth ?? 6);
 	const none: AnnualStatus = { year, expected: 0, paid: 0, due, state: 'none' };
-	if (!a || !unit.participates || unit.exempt) return none;
+	if (!a || !unit.participates || unit.exempt || (a.onlyKinds?.length && !a.onlyKinds.includes(unit.kind))) return none;
 	if (book.settings.startMonth > due.slice(0, 7)) return none;
 	const expected = unit.occupancy === 'empty' ? a.empty : a.occupied;
 	if (expected <= 0) return none;
 	const y = String(year);
 	let paid = 0;
-	for (const p of book.payments) if (p.unitId === unit.id && !p.reversed && p.date.startsWith(y)) paid += p.amount;
+	// Отделно събираният фонд не е част от годишната вноска (RG-35).
+	const separate = fundIsSeparate(book);
+	for (const p of book.payments) if (p.unitId === unit.id && !p.reversed && p.date.startsWith(y) && !(separate && p.forFund)) paid += p.amount;
 	for (const e of book.expenses) if (e.paid.from === 'unit' && e.paid.unitId === unit.id && e.month.startsWith(y)) paid += e.amount;
 	const state: AnnualState = paid >= expected ? 'paid' : today > due ? 'late' : 'pending';
 	return { year, expected, paid, due, state };
@@ -288,11 +361,88 @@ export function paidShare(book: Book, byUnit: Map<string, Account>): PaidShare {
 	return { paid, owes, total, paidPct: total ? Math.round((paid / total) * 100) : 100 };
 }
 
-/** Фонд „Ремонт“ (RG-11): начислено − платено от фонда. */
-export function fundBalance(book: Book, charges: Charge[] = allCharges(book)): Cents {
-	const accrued = charges.reduce((s, c) => s + (c.source === 'fund' ? c.amount : 0), 0);
+/** Фонд „Ремонт“ (RG-11, RG-35): колко е събрано наистина, а не само начислено. */
+export interface FundState {
+	/** Събрано преди първия месец. */
+	opening: Cents;
+	/** Начислено на имотите. */
+	charged: Cents;
+	/** От начисленото: внесено и още дължимо. */
+	collected: Cents;
+	missing: Cents;
+	/** Разходи, платени от фонда. */
+	spent: Cents;
+	/** Парите във фонда сега: opening + collected − spent. */
+	inHand: Cents;
+}
+
+/**
+ * Включен фонд: внесеното покрива първо поддръжката, после фонда — недостигът е за сметка на фонда.
+ * Отделен фонд: събрано е точно това, което е платено за фонда.
+ */
+export function fundState(book: Book, byUnit: Map<string, Account> = accounts(book)): FundState {
+	const separate = fundIsSeparate(book);
+	const opening = book.settings.fund.opening ?? 0;
 	const spent = book.expenses.reduce((s, e) => s + (e.paid.from === 'fund' ? e.amount : 0), 0);
-	return accrued - spent;
+	let charged = 0;
+	let collected = 0;
+	let missing = 0;
+	for (const a of byUnit.values()) charged += a.fund;
+	// Неуреден дълг на бивш собственик също е несъбран.
+	const former = new Map<string, Cents>();
+	for (const o of book.ownerChanges) {
+		if (o.mode !== 'reset') continue;
+		if (separate) {
+			if (o.settled) collected -= o.fundPart ?? 0;
+			else missing += Math.max(0, -(o.fundPart ?? 0));
+		} else if (!o.settled && o.balance < 0) former.set(o.unitId, (former.get(o.unitId) ?? 0) - o.balance);
+	}
+	for (const g of ownerAccounts(book, byUnit)) {
+		if (separate) {
+			collected += g.unitIds.reduce((s, id) => s + byUnit.get(id)!.fundPaid, 0);
+			missing += Math.max(0, -g.fund);
+		} else {
+			const due = g.unitIds.reduce((s, id) => s + byUnit.get(id)!.fund, 0);
+			const debt = Math.max(0, -g.balance) + g.unitIds.reduce((s, id) => s + (former.get(id) ?? 0), 0);
+			missing += Math.min(due, debt);
+		}
+	}
+	if (!separate) collected = charged - missing;
+	return { opening, charged, collected, missing, spent, inHand: opening + collected - spent };
+}
+
+/** Ред от плащане: имот, сума, само за фонда или не. */
+export interface PayLine {
+	unitId: string;
+	amount: Cents;
+	forFund?: boolean;
+}
+
+/**
+ * Разделя една сума между имотите на собственика (RG-33): първо дълговете за поддръжка,
+ * после за отделно събиран фонд; остатъкът отива към избрания имот.
+ */
+export function splitForOwner(book: Book, byUnit: Map<string, Account>, unitId: string, total: Cents): PayLine[] {
+	const g = ownerAccounts(book, byUnit).find((x) => x.unitIds.includes(unitId));
+	if (!g) return [];
+	const ids = [unitId, ...g.unitIds.filter((id) => id !== unitId)];
+	const lines = new Map<string, PayLine>();
+	let left = total;
+	const put = (id: string, amount: Cents, forFund: boolean) => {
+		if (amount <= 0) return;
+		const k = `${id}|${forFund}`;
+		const l = lines.get(k) ?? { unitId: id, amount: 0, forFund: forFund || undefined };
+		l.amount += amount;
+		lines.set(k, l);
+		left -= amount;
+	};
+	for (const id of ids) {
+		const a = byUnit.get(id)!;
+		put(id, Math.min(left, Math.max(0, -(a.balance - a.fundBalance))), false);
+	}
+	for (const id of ids) put(id, Math.min(left, Math.max(0, -byUnit.get(id)!.fundBalance)), true);
+	put(unitId, left, false);
+	return [...lines.values()];
 }
 
 export function expensesByMonth(book: Book): Map<Month, Cents> {
@@ -305,12 +455,19 @@ export function expensesByMonth(book: Book): Map<Month, Cents> {
 
 export interface Issue {
 	text: string;
+	/** Липсват идеални части — за да може импортът да го каже веднъж, а не за всеки месец. */
+	missingParts?: boolean;
 }
 
 /** Проверки за целостта: сборът на дяловете = разхода; разходи без участници. */
 export function checks(book: Book, month?: Month): Issue[] {
 	const issues: Issue[] = [];
 	const cats = new Map(book.categories.map((c) => [c.id, c]));
+	const names = (us: Unit[]) => (us.length > 8 ? `${us.slice(0, 8).map((u) => u.number).join(', ')} и още ${us.length - 8}` : us.map((u) => u.number).join(', '));
+	if (book.settings.fund.method === 'idealParts') {
+		const none = fundUnits(book).filter((u) => !u.idealPart);
+		if (none.length) issues.push({ text: `Фонд „Ремонт“ се дели по идеални части, а имоти ${names(none)} нямат въведени. Техният дял се плаща от другите.`, missingParts: true });
+	}
 	for (const e of book.expenses.filter((x) => !month || x.month === month)) {
 		const cat = cats.get(e.categoryId);
 		if (!cat) {
@@ -318,6 +475,11 @@ export function checks(book: Book, month?: Month): Issue[] {
 			continue;
 		}
 		if (cat.method === 'none') continue;
+		if (cat.method === 'idealParts' && !book.closures.some((c) => c.month === e.month)) {
+			const all = eligibleUnits(book, e, cat);
+			const none = all.filter((u) => !u.idealPart);
+			if (none.length && none.length < all.length) issues.push({ text: `„${cat.name}“ (${e.month}): имоти ${names(none)} нямат идеални части. Техният дял се плаща от другите.`, missingParts: true });
+		}
 		const sum = chargesForMonth(book, e.month)
 			.filter((c) => c.expenseId === e.id)
 			.reduce((s, c) => s + c.amount, 0);
@@ -328,10 +490,11 @@ export function checks(book: Book, month?: Month): Issue[] {
 }
 
 export function summarize(book: Book) {
-	const charges = allCharges(book);
+	const charges = chargesNow(book);
 	const byUnit = accounts(book, charges);
 	const list = [...byUnit.values()];
 	const owing = list.filter((a) => a.status === 'owes');
+	const owners = ownerAccounts(book, byUnit);
 	return {
 		charges,
 		accounts: byUnit,
@@ -339,9 +502,10 @@ export function summarize(book: Book) {
 		cashByHolder: cashByHolder(book),
 		share: paidShare(book, byUnit),
 		former: formerAccounts(book),
-		fund: fundBalance(book, charges),
+		fund: fundState(book, byUnit),
+		owners,
 		owingCount: owing.length,
-		owingTotal: owing.reduce((s, a) => s - a.balance, 0),
+		owingTotal: owners.reduce((s, g) => s + g.owes, 0),
 		paidCount: list.filter((a) => a.status === 'paid').length,
 		exemptCount: list.filter((a) => a.status === 'exempt').length,
 		byMonth: expensesByMonth(book)

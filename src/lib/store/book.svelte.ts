@@ -1,13 +1,15 @@
 /** Текущата етажна собственост: дневник → книга → изчисления. */
 import { summarize } from '../core/ledger.ts';
+import { todayIso } from '../core/months.ts';
 import { apply, check, replay, type Entry, type Op } from '../core/ops.ts';
 import type { Book } from '../core/types.ts';
-import { getBook, requestPersist, saveBook, setCurrentId, type StoredBook } from './db.ts';
+import { ConflictError, getBook, requestPersist, saveBook, setCurrentId, type StoredBook } from './db.ts';
 
 class BookStore {
-	rec = $state<StoredBook | null>(null);
+	rec = $state.raw<StoredBook | null>(null);
 	loading = $state(true);
-	error = $state<string | null>(null);
+	/** Докато записва, екранът не приема нови натискания (двоен клик). */
+	saving = $state(false);
 
 	book = $derived<Book | null>(this.rec ? replay(this.rec.entries) : null);
 	sum = $derived(this.book ? summarize(this.book) : null);
@@ -20,29 +22,54 @@ class BookStore {
 		return !!this.rec;
 	}
 
+	/** Презарежда отворената книга, ако друг раздел я е променил. */
+	async refresh(id: string): Promise<void> {
+		if (this.rec?.id !== id || this.saving) return;
+		const fresh = await getBook(id);
+		if (fresh && (fresh.rev ?? 0) > (this.rec?.rev ?? 0)) this.rec = fresh;
+	}
+
+	/** Първо записва, после показва. Връща текст на грешката или null. */
+	private async save(next: StoredBook): Promise<string | null> {
+		this.saving = true;
+		try {
+			this.rec = await saveBook(next, next.rev ?? 0);
+			return null;
+		} catch (e) {
+			if (e instanceof ConflictError) {
+				const fresh = await getBook(next.id).catch(() => undefined);
+				if (!fresh) return 'Книгата вече я няма в този браузър (изтрита е в друг раздел).';
+				this.rec = fresh;
+				return 'Книгата беше променена в друг раздел. Показани са новите данни. Проверете и запишете пак.';
+			}
+			const full = (e as Error | null)?.name === 'QuotaExceededError';
+			return `Не е записано${full ? ': няма място в браузъра' : ''}. Изтеглете архив от „Настройки“ и опитайте пак.`;
+		} finally {
+			this.saving = false;
+		}
+	}
+
 	/** Записва една или няколко операции. Връща текст на грешката или null. */
 	async run(items: Array<{ op: Op; text: string }>): Promise<string | null> {
 		if (!this.rec) return 'Няма отворена етажна собственост.';
+		if (this.saving) return 'Изчакайте, предишният запис още не е готов.';
 		let book = this.book;
 		const at = new Date().toISOString();
 		const added: Entry[] = [];
 		let n = this.rec.entries.length;
 		for (const { op, text } of items) {
-			const err = check(book, op);
+			const err = check(book, op, todayIso());
 			if (err) return err;
 			book = apply(book, op);
 			added.push({ n: ++n, at, text, op });
 		}
 		const name = book?.settings.name ?? this.rec.name;
-		this.rec = { ...this.rec, name, entries: [...this.rec.entries, ...added], updatedAt: at };
-		await saveBook(this.rec);
-		return null;
+		return this.save({ ...this.rec, name, entries: [...this.rec.entries, ...added], updatedAt: at });
 	}
 
 	async markBackup() {
 		if (!this.rec) return;
-		this.rec = { ...this.rec, lastBackup: new Date().toISOString(), backupEntries: this.rec.entries.length };
-		await saveBook(this.rec);
+		await this.save({ ...this.rec, lastBackup: new Date().toISOString(), backupEntries: this.rec.entries.length });
 	}
 
 	/** Нужно ли е напомняне за архив (EF-12). */

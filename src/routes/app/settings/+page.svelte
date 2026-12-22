@@ -4,11 +4,14 @@
 	import { onMount } from 'svelte';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
 	import { holdersOf, newId } from '#lib/core/ops.ts';
-	import type { FundMethod, Holder } from '#lib/core/types.ts';
+	import { wages } from '#lib/core/ledger.ts';
+	import type { FundMethod, Holder, UnitKind } from '#lib/core/types.ts';
 	import { downloadBackup } from '#lib/store/backup.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import { clearCurrentId, deleteBook, isPersisted, requestPersist } from '#lib/store/db.ts';
-	import { dateBg, eurInput, FUND, MONTH_NAMES } from '#lib/ui/labels.ts';
+	import KindPicker from '#lib/ui/KindPicker.svelte';
+	import Structure from '#lib/ui/Structure.svelte';
+	import { COLLECT, dateBg, eurInput, FUND, kindsIn, MONTH_NAMES } from '#lib/ui/labels.ts';
 
 	const book = $derived(store.book!);
 	let name = $state(store.book!.settings.name);
@@ -16,6 +19,12 @@
 	let openingCash = $state((store.book!.settings.openingCash / 100).toLocaleString('bg-BG', { minimumFractionDigits: 2 }));
 	let fundMethod = $state<FundMethod>(store.book!.settings.fund.method);
 	let fundAmount = $state(store.book!.settings.fund.amount ? (store.book!.settings.fund.amount / 100).toLocaleString('bg-BG', { minimumFractionDigits: 2 }) : '');
+	let collect = $state(store.book!.settings.fund.collect ?? 'included');
+	let fundOpening = $state(eurInput(store.book!.settings.fund.opening ?? 0));
+	let fundKinds = $state<UnitKind[] | undefined>(store.book!.settings.fund.onlyKinds);
+	let annualKinds = $state<UnitKind[] | undefined>(store.book!.settings.annual?.onlyKinds);
+	const kinds = $derived(kindsIn(book.units));
+	const locked = $derived(book.closures.length > 0);
 	// Пари и вноски
 	const st0 = store.book!.settings;
 	let holders = $state<Holder[]>(holdersOf(st0).map((h) => ({ ...h })));
@@ -31,7 +40,7 @@
 		err = msg = '';
 		let annual;
 		try {
-			annual = annualOn ? { occupied: parseEur(annualOccupied || '0'), empty: parseEur(annualEmpty || '0'), dueMonth } : undefined;
+			annual = annualOn ? { occupied: parseEur(annualOccupied || '0'), empty: parseEur(annualEmpty || '0'), dueMonth, onlyKinds: $state.snapshot(annualKinds) } : undefined;
 		} catch (x) {
 			return (err = (x as Error).message);
 		}
@@ -61,16 +70,18 @@
 		err = msg = '';
 		let cash = 0;
 		let amount = 0;
+		let opening = 0;
 		try {
 			cash = parseEur(openingCash.replace('−', '-') || '0');
 			amount = fundMethod === 'fixed' || fundMethod === 'idealParts' ? parseEur(fundAmount) : 0;
+			opening = fundMethod === 'off' ? 0 : parseEur(fundOpening || '0');
 		} catch (x) {
 			return (err = (x as Error).message);
 		}
 		const res = await store.run([
 			{
-				op: { t: 'settings', settings: { name: name.trim() || book.settings.name, address: address.trim() || undefined, openingCash: cash, fund: { method: fundMethod, amount } } },
-				text: `Настройки: ${FUND[fundMethod]}${amount ? ` ${formatEur(amount)}` : ''}, каса при старта ${formatEur(cash)}`
+				op: { t: 'settings', settings: { name: name.trim() || book.settings.name, address: address.trim() || undefined, openingCash: cash, fund: { method: fundMethod, amount, collect, opening: opening || undefined, onlyKinds: $state.snapshot(fundKinds) } } },
+				text: `Настройки: ${FUND[fundMethod]}${fundMethod === 'off' ? '' : collect === 'separate' ? ', отделно' : ', включен'}${amount ? ` ${formatEur(amount)}` : ''}, каса при старта ${formatEur(cash)}`
 			}
 		]);
 		if (res) err = res;
@@ -131,7 +142,7 @@
 		<div class="fields">
 			<label class="field">Име<input bind:value={name} /></label>
 			<label class="field">Адрес<input bind:value={address} /></label>
-			<label class="field">Пари в касата при старта (€)<input inputmode="decimal" bind:value={openingCash} /></label>
+			<label class="field">Пари в касата при старта (€)<input inputmode="decimal" bind:value={openingCash} disabled={locked} /></label>
 			<label class="field">Начало на воденето<input value={book.settings.startMonth} disabled /></label>
 		</div>
 		<h3>Фонд „Ремонт“</h3>
@@ -141,8 +152,22 @@
 		{#if fundMethod === 'fixed' || fundMethod === 'idealParts'}
 			<label class="field narrow">{fundMethod === 'fixed' ? 'Сума на имот на месец (€)' : 'Обща сума на месец (€)'}<input inputmode="decimal" bind:value={fundAmount} /></label>
 		{/if}
+		{#if fundMethod !== 'off'}
+			{#each Object.entries(COLLECT) as [id, label] (id)}
+				<label class="check"><input type="radio" name="collect" value={id} bind:group={collect} /> {label}</label>
+			{/each}
+			<div class="row"><span class="muted small">Плащат го:</span><KindPicker {kinds} bind:value={fundKinds} label="Кои имоти плащат фонда" /></div>
+			<label class="field narrow">Събрано във фонда при старта (€)<input inputmode="decimal" bind:value={fundOpening} disabled={locked} placeholder="0,00" /></label>
+			<p class="muted small">Тази сума е част от парите в касата при старта.</p>
+		{/if}
+		{#if locked}<p class="muted small">Началните суми са заключени, защото има приключен месец.</p>{/if}
 		<div><button class="btn primary">Запази</button></div>
 	</form>
+
+	<section class="card stack">
+		<h2>Сгради и входове</h2>
+		<Structure {book} run={(items) => store.run(items)} />
+	</section>
 
 	<form class="card stack" onsubmit={saveMoney}>
 		<h2>Пари и вноски</h2>
@@ -169,6 +194,7 @@
 				<label class="field">Необитаван имот (€)<input inputmode="decimal" bind:value={annualEmpty} /></label>
 				<label class="field">Срок: до края на<select bind:value={dueMonth}>{#each MONTH_NAMES.slice(1) as m, i (i)}<option value={i + 1}>{m}</option>{/each}</select></label>
 			</div>
+			<div class="row"><span class="muted small">Дължат я:</span><KindPicker {kinds} bind:value={annualKinds} label="Кои имоти дължат годишна вноска" /></div>
 			<p class="muted small">Всичко, внесено през годината, се брои към вноската. „Не се знае“ се брои като обитаван.</p>
 		{/if}
 
@@ -180,7 +206,7 @@
 
 	<form class="card stack" onsubmit={saveWage}>
 		<h2>Минимална работна заплата (за минимума на фонда)</h2>
-		<p class="small muted">{Object.entries(book.settings.minWage).map(([y, v]) => `${y}: ${formatEur(v)}`).join('; ')}</p>
+		<p class="small muted">{Object.entries(wages(book)).map(([y, v]) => `${y}: ${formatEur(v)}`).join('; ')}</p>
 		<div class="row">
 			<input class="inp yr" type="number" bind:value={wageYear} aria-label="Година" />
 			<input class="inp" inputmode="decimal" bind:value={wage} placeholder="МРЗ в евро" aria-label="МРЗ" />

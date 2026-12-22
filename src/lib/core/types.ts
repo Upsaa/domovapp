@@ -50,6 +50,11 @@ export interface Unit {
 	exempt?: { reason: string };
 	/** Категории, от които имотът е изключен. */
 	excludedFrom?: string[];
+	/**
+	 * Имотите с еднакъв owner са на един собственик (RG-33): апартамент, гараж, мазе…
+	 * Имат обща сметка, но дяловете се виждат за всеки имот. Не съдържа име.
+	 */
+	owner?: string;
 	/** Пренесено при старта: + платено напред, − дълг. */
 	opening: Cents;
 	/** Контакт по желание. Пази се само на устройството. */
@@ -66,6 +71,10 @@ export interface Category {
 	onlyKinds?: UnitKind[];
 	/** Само за тези имоти. */
 	onlyUnits?: string[];
+	/** Етажи, които не плащат тази категория, напр. [1] за тока на асансьора (RG-34). */
+	exceptFloors?: number[];
+	/** Решение на общото събрание, когато правилото се различава от закона. */
+	decision?: string;
 }
 
 export type Scope =
@@ -111,6 +120,8 @@ export interface Payment {
 	receipt: number;
 	/** Кой е прибрал парите (RG-20). Без него — първият държател. */
 	holder?: string;
+	/** Плащане само за фонд „Ремонт“, когато той се събира отделно (RG-35). */
+	forFund?: boolean;
 	reversed?: { reason: string; at: string };
 }
 
@@ -141,6 +152,8 @@ export interface OwnerChange {
 	mode: 'keep' | 'reset';
 	/** Сметката на имота към момента на смяната: + надплатено, − дълг. */
 	balance: Cents;
+	/** Частта от balance, която е за отделно събиран фонд „Ремонт“. */
+	fundPart?: Cents;
 	/** Как да се казва бившият собственик в списъците (по желание). */
 	formerName?: string;
 	note?: string;
@@ -154,6 +167,8 @@ export interface AnnualSettings {
 	empty: Cents;
 	/** До края на кой месец (1–12). По подразбиране 6 — до 30 юни. */
 	dueMonth: number;
+	/** Само тези видове имоти я дължат. Празно — всички. */
+	onlyKinds?: UnitKind[];
 }
 
 export type FundMethod = 'off' | 'fixed' | 'idealParts' | 'legalMin';
@@ -162,6 +177,15 @@ export interface FundSettings {
 	method: FundMethod;
 	/** fixed: сума на имот на месец; idealParts: обща сума на месец. */
 	amount: Cents;
+	/**
+	 * Как се събира (RG-35). included: влиза в това, което имотът и без това внася;
+	 * separate: плаща се отделно и има своя сметка. Без стойност — included.
+	 */
+	collect?: 'included' | 'separate';
+	/** Събрано във фонда преди първия месец. Част е от началната каса. */
+	opening?: Cents;
+	/** Само тези видове имоти плащат фонда. Празно — всички. */
+	onlyKinds?: UnitKind[];
 }
 
 export interface Settings {

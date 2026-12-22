@@ -5,14 +5,24 @@
 	import { onMount } from 'svelte';
 	import { downloadBackup } from '#lib/store/backup.ts';
 	import { store } from '#lib/store/book.svelte.ts';
-	import { currentId } from '#lib/store/db.ts';
+	import { currentId, onOtherTab } from '#lib/store/db.ts';
 	import Brand from '#lib/ui/Brand.svelte';
 
 	let { children } = $props();
 
-	onMount(async () => {
-		if (!(await store.load(currentId()))) goto(resolve('/'));
+	onMount(() => {
+		store.load(currentId()).then((found) => {
+			if (!found) goto(resolve('/'));
+		});
+		return onOtherTab((id) => store.refresh(id));
 	});
+
+	/** Докато се записва, второ натискане (двоен клик) не прави нищо. */
+	function guard(e: Event) {
+		if (!store.saving) return;
+		e.preventDefault();
+		e.stopPropagation();
+	}
 
 	const tabs = [
 		{ href: '/app', label: 'Табло' },
@@ -34,6 +44,8 @@
 		await store.markBackup();
 	}
 </script>
+
+<svelte:window onclickcapture={guard} onsubmitcapture={guard} />
 
 {#if store.loading}
 	<p class="wrap muted">Зареждане…</p>

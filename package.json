@@ -1,6 +1,6 @@
 {
 	"name": "domovapp",
-	"version": "0.3.0",
+	"version": "0.3.1",
 	"private": true,
 	"type": "module",
 	"imports": {
@@ -33,6 +33,7 @@
 		"node": ">=22"
 	},
 	"dependencies": {
+		"@fontsource-variable/onest": "^5.3.2",
 		"fflate": "^0.8.4"
 	}
 }

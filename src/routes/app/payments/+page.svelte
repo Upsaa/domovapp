@@ -1,12 +1,13 @@
 <script lang="ts">
 	import { page } from '$app/state';
-	import { annualStatus } from '#lib/core/ledger.ts';
+	import { annualStatus, fundIsSeparate, splitForOwner } from '#lib/core/ledger.ts';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
 	import { monthOf } from '#lib/core/months.ts';
 	import { holderOrFirst, holdersOf, isClosed, newId, nextReceipt, type Op } from '#lib/core/ops.ts';
 	import type { Payment, Transfer } from '#lib/core/types.ts';
 	import { store } from '#lib/store/book.svelte.ts';
-	import { dateBg, todayIso } from '#lib/ui/labels.ts';
+	import { dateBg, eurInput, todayIso } from '#lib/ui/labels.ts';
+	import Receipt from '#lib/ui/Receipt.svelte';
 
 	const book = $derived(store.book!);
 	const s = $derived(store.sum!);
@@ -14,13 +15,22 @@
 	const holderName = (id?: string) => holders.find((h) => h.id === holderOrFirst(book.settings, id))?.name ?? '';
 
 	// Ново плащане: един или няколко имота на една разписка (RG-22).
-	let lines = $state([{ unitId: page.url.searchParams.get('unit') ?? '', amount: '' }]);
+	interface Line {
+		unitId: string;
+		amount: string;
+		forFund: boolean;
+	}
+	const blank = (unitId = ''): Line => ({ unitId, amount: '', forFund: false });
+	let lines = $state<Line[]>([blank(page.url.searchParams.get('unit') ?? '')]);
+	const separate = $derived(fundIsSeparate(book));
 	let date = $state(todayIso());
 	let method = $state<'cash' | 'bank'>('cash');
 	let holder = $state('');
 	let note = $state('');
 	let err = $state('');
-	let receipt = $state<Payment[] | null>(null);
+	/** Коя разписка е отворена. */
+	let shown = $state<number | null>(null);
+	const receipt = $derived(shown === null ? [] : book.payments.filter((p) => p.receipt === shown));
 	let q = $state('');
 
 	const unit = (id: string) => book.units.find((u) => u.id === id);
@@ -32,6 +42,27 @@
 	};
 	const year = $derived(Number(date.slice(0, 4)) || new Date().getFullYear());
 	const balOf = (id: string) => s.accounts.get(id)?.balance ?? 0;
+	const debtText = (id: string) => {
+		const a = s.accounts.get(id);
+		if (!a) return '';
+		const one = (v: number, what: string) => (v < 0 ? `${what}дължи ${formatEur(-v)}` : `${what}платено, напред с ${formatEur(v)}`);
+		return separate ? `${one(a.balance - a.fundBalance, 'Поддръжка: ')} · ${one(a.fundBalance, 'фонд: ')}` : one(a.balance, '').replace(/^./, (c) => c.toUpperCase());
+	};
+	/** Другите имоти на същия собственик (RG-33). */
+	const siblings = (id: string) => {
+		const owner = unit(id)?.owner;
+		return owner ? book.units.filter((u) => u.owner === owner && u.id !== id) : [];
+	};
+	/** Разделя въведената сума между имотите на собственика. */
+	function split(l: Line) {
+		err = '';
+		try {
+			const parts = splitForOwner(book, s.accounts, l.unitId, parseEur(l.amount));
+			lines = parts.map((p) => ({ unitId: p.unitId, amount: eurInput(p.amount), forFund: !!p.forFund }));
+		} catch {
+			err = 'Първо въведете цялата сума.';
+		}
+	}
 	const annualText = (id: string) => {
 		const u = unit(id);
 		const an = u ? annualStatus(book, u, year, todayIso()) : null;
@@ -51,24 +82,24 @@
 	async function add(e: SubmitEvent) {
 		e.preventDefault();
 		err = '';
-		receipt = null;
+		shown = null;
 		const filled = lines.filter((l) => l.unitId || l.amount);
 		if (!filled.length || filled.some((l) => !l.unitId)) return (err = 'Изберете имот на всеки ред.');
-		if (new Set(filled.map((l) => l.unitId)).size !== filled.length) return (err = 'Един имот е избран два пъти.');
+		if (new Set(filled.map((l) => `${l.unitId}|${l.forFund}`)).size !== filled.length) return (err = 'Един имот е избран два пъти.');
 		const no = nextReceipt(book);
 		const h = holders.length > 1 ? holder || holders[0].id : undefined;
 		const recs: Payment[] = [];
 		try {
-			for (const l of filled) recs.push({ id: newId('p'), unitId: l.unitId, date, amount: parseEur(l.amount), method, note: note.trim() || undefined, receipt: no, holder: h });
+			for (const l of filled) recs.push({ id: newId('p'), unitId: l.unitId, date, amount: parseEur(l.amount), method, note: note.trim() || undefined, receipt: no, holder: h, forFund: (separate && l.forFund) || undefined });
 		} catch (x) {
 			return (err = (x as Error).message);
 		}
 		const res = await store.run(
-			recs.map((r) => ({ op: { t: 'put', c: 'payments', r } as Op, text: `Плащане № ${no}: имот ${label(r.unitId)}, ${formatEur(r.amount)}${h ? `, прибрал ${holderName(h)}` : ''}` }))
+			recs.map((r) => ({ op: { t: 'put', c: 'payments', r } as Op, text: `Плащане № ${no}: имот ${label(r.unitId)}, ${formatEur(r.amount)}${r.forFund ? ' за фонда' : ''}${h ? `, прибрал ${holderName(h)}` : ''}` }))
 		);
 		if (res) return (err = res);
-		receipt = recs;
-		lines = [{ unitId: '', amount: '' }];
+		shown = no;
+		lines = [blank()];
 		note = '';
 	}
 
@@ -134,38 +165,34 @@
 							</select>
 						</label>
 						<label class="field">Сума (€)<input inputmode="decimal" bind:value={l.amount} placeholder="35,00" required /></label>
+						{#if separate}<label class="field">За какво<select bind:value={l.forFund}><option value={false}>Поддръжка</option><option value={true}>Фонд „Ремонт“</option></select></label>{/if}
 						{#if lines.length > 1}<button type="button" class="btn small rm" onclick={() => lines.splice(i, 1)} aria-label="Махни реда">Махни</button>{/if}
 					</div>
 					{#if l.unitId}
 						<p class="small hint">
-							<span class={balOf(l.unitId) < 0 ? 'due' : 'ok'}>{balOf(l.unitId) < 0 ? `Дължи ${formatEur(-balOf(l.unitId))}` : `Платено, напред с ${formatEur(balOf(l.unitId))}`}</span>
+							<span class={balOf(l.unitId) < 0 ? 'due' : 'ok'}>{debtText(l.unitId)}</span>
 							{#if annualText(l.unitId)}<span class="muted"> · {annualText(l.unitId)}</span>{/if}
 						</p>
+						{#if lines.length === 1 && siblings(l.unitId).length}
+							<p class="small hint row"><span class="muted">Собственикът има и {siblings(l.unitId).map((u) => label(u.id)).join(', ')}.</span><button type="button" class="btn small" onclick={() => split(l)}>Раздели сумата между имотите</button></p>
+						{/if}
 					{/if}
 				</div>
 			{/each}
-			<div><button type="button" class="btn small" onclick={() => lines.push({ unitId: '', amount: '' })}>+ Още имот на същата разписка</button></div>
+			<div><button type="button" class="btn small" onclick={() => lines.push(blank())}>+ Още имот на същата разписка</button></div>
 			<div class="fields">
-				<label class="field">Дата<input type="date" bind:value={date} required /></label>
+				<label class="field">Дата<input type="date" bind:value={date} max={todayIso()} required /></label>
 				<label class="field">Начин<select bind:value={method}><option value="cash">В брой</option><option value="bank">По банка</option></select></label>
-				{#if holders.length > 1}<label class="field">Прибрал парите<select bind:value={holder}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>{/if}
+				{#if holders.length > 1}<label class="field">Прибрал парите<select bind:value={() => holder || holders[0].id, (v) => (holder = v)}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>{/if}
 			</div>
 			<label class="field">Бележка<input bind:value={note} placeholder="годишна вноска {year}" /></label>
 			{#if isClosed(book, monthOf(date))}<p class="notice warn">Месецът на тази дата е приключен. Изберете дата в отворен месец.</p>{/if}
 			{#if err}<p class="notice err">{err}</p>{/if}
 			<div><button class="btn primary">Запиши плащането</button></div>
 		</form>
-		{#if receipt}
-			<div class="receipt" aria-live="polite">
-				<p class="big">✓</p>
-				<p><strong>Разписка № {receipt[0].receipt}</strong></p>
-				<p>{dateBg(receipt[0].date)}, {receipt[0].method === 'cash' ? 'в брой' : 'по банка'}{holders.length > 1 ? `, прибрал ${holderName(receipt[0].holder)}` : ''}</p>
-				{#each receipt as r (r.id)}
-					<p class="spread rl"><span>Имот {label(r.unitId)}</span><span class="num">{formatEur(r.amount)}</span></p>
-				{/each}
-				<p class="sum num">{formatEur(receipt.reduce((t, r) => t + r.amount, 0))}</p>
-				<p class="muted small">Лична сметка след плащането: {receipt.map((r) => `${label(r.unitId)}: ${formatEur(s.accounts.get(r.unitId)?.balance ?? 0, { sign: true })}`).join('; ')}</p>
-				<button class="btn small" onclick={() => window.print()}>Печат</button>
+		{#if receipt.length}
+			<div aria-live="polite">
+				<Receipt {book} lines={receipt} after={receipt[0].reversed ? '' : `Лична сметка сега: ${[...new Set(receipt.map((r) => r.unitId))].map((id) => `${label(id)}: ${formatEur(s.accounts.get(id)?.balance ?? 0, { sign: true })}`).join('; ')}`} onclose={() => (shown = null)} />
 			</div>
 		{/if}
 	</section>
@@ -180,10 +207,10 @@
 						<tbody>
 							{#each receipts as r (r.no)}
 								<tr class={[r.reversed && 'off']} title={r.ps[0].reversed ? `Сторно: ${r.ps[0].reversed.reason}` : (r.ps[0].note ?? '')}>
-									<td>{r.no}</td>
-									<td>{dateBg(r.ps[0].date)}</td>
-									<td>{r.ps.map((p) => label(p.unitId)).join(', ')}</td>
-									<td>{r.ps[0].method === 'cash' ? 'в брой' : 'банка'}</td>
+									<td><button type="button" class="link" onclick={() => (shown = r.no)} aria-label="Отвори разписка № {r.no}">{r.no}</button></td>
+									<td class="nw">{dateBg(r.ps[0].date)}</td>
+									<td>{[...new Set(r.ps.map((p) => label(p.unitId)))].join(', ')}</td>
+									<td class="nw">{r.ps[0].method === 'cash' ? 'в брой' : 'банка'}</td>
 									{#if holders.length > 1}<td>{holderName(r.ps[0].holder)}</td>{/if}
 									<td class="r">{formatEur(r.total)}</td>
 									<td>{#if !r.reversed && !isClosed(book, monthOf(r.ps[0].date))}<button class="btn small" onclick={() => reverse(r.no, r.ps)}>Сторно</button>{/if}</td>
@@ -204,8 +231,8 @@
 				<p class="small">{#each holders as h, i (h.id)}{i ? ' · ' : ''}{h.name}: <strong class="num">{formatEur(s.cashByHolder.get(h.id) ?? 0)}</strong>{/each}</p>
 				<form class="stack" onsubmit={transfer}>
 					<div class="fields">
-						<label class="field">От<select bind:value={tFrom}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>
-						<label class="field">На<select bind:value={tTo}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>
+						<label class="field">От<select bind:value={() => tFrom || holders[0].id, (v) => (tFrom = v)}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>
+						<label class="field">На<select bind:value={() => tTo || holders.find((h) => h.id !== (tFrom || holders[0].id))!.id, (v) => (tTo = v)}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>
 						<label class="field">Сума (€)<input inputmode="decimal" bind:value={tAmount} required /></label>
 						<label class="field">Дата<input type="date" bind:value={tDate} required /></label>
 					</div>
@@ -239,19 +266,6 @@
 		margin: 0;
 		font-size: 18px;
 	}
-	.receipt {
-		border: 2px dashed var(--aqua-line);
-		border-radius: var(--radius-md);
-		padding: 16px;
-		text-align: center;
-	}
-	.receipt p {
-		margin: 4px 0;
-	}
-	.receipt .big {
-		font-size: 34px;
-		color: var(--primary);
-	}
 	.line {
 		border-bottom: 1px dashed var(--line);
 		padding-bottom: 8px;
@@ -270,10 +284,6 @@
 		color: var(--primary);
 		font-weight: 600;
 	}
-	.rl {
-		max-width: 260px;
-		margin: 2px auto !important;
-	}
 	.plain {
 		list-style: none;
 		margin: 0;
@@ -284,22 +294,20 @@
 		border-top: 1px solid var(--line);
 		font-size: 14px;
 	}
-	.receipt .sum {
-		font-size: 26px;
-		font-weight: 700;
+	.nw {
+		white-space: nowrap;
+	}
+	.link {
+		border: 0;
+		padding: 4px 6px;
+		background: none;
+		color: var(--primary);
+		text-decoration: underline;
+		cursor: pointer;
 	}
 	@media (max-width: 900px) {
 		.grid {
 			grid-template-columns: 1fr;
-		}
-	}
-	@media print {
-		:global(header),
-		:global(.notice),
-		form,
-		.grid > div,
-		.receipt button {
-			display: none !important;
 		}
 	}
 </style>

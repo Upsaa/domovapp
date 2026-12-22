@@ -1,11 +1,12 @@
 <script lang="ts">
 	import { chargesForMonth, checks } from '#lib/core/ledger.ts';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
-	import { addMonths, monthLabel, monthOf } from '#lib/core/months.ts';
+	import { addMonths, lastDayOf, monthLabel, monthOf } from '#lib/core/months.ts';
 	import { holderOrFirst, holdersOf, isClosed, newId } from '#lib/core/ops.ts';
-	import type { Category, Expense, Method, Scope, UnitKind } from '#lib/core/types.ts';
+	import type { Category, Expense, Scope } from '#lib/core/types.ts';
 	import { store } from '#lib/store/book.svelte.ts';
-	import { KIND, METHOD } from '#lib/ui/labels.ts';
+	import CategoryForm from '#lib/ui/CategoryForm.svelte';
+	import { floorsText, KIND, kindsIn, METHOD, todayIso } from '#lib/ui/labels.ts';
 
 	const book = $derived(store.book!);
 	let month = $state(monthOf(new Date()));
@@ -13,9 +14,14 @@
 		if (month < book.settings.startMonth) month = book.settings.startMonth;
 	});
 	const closed = $derived(isClosed(book, month));
+	/** Месецът още не е започнал или не е свършил (RG-36). */
+	const future = $derived(month > monthOf(todayIso()));
+	const running = $derived(todayIso() < lastDayOf(month));
+	const lastClosed = $derived(closed && !isClosed(book, addMonths(month, 1)));
 	const list = $derived(book.expenses.filter((e) => e.month === month));
 	const total = $derived(list.reduce((s, e) => s + e.amount, 0));
 	const issues = $derived(checks(book, month));
+	const kinds = $derived(kindsIn(book.units));
 	const catName = $derived(new Map(book.categories.map((c) => [c.id, c.name])));
 	const monthPayments = $derived(book.payments.filter((p) => !p.reversed && monthOf(p.date) === month).reduce((s, p) => s + p.amount, 0));
 
@@ -80,29 +86,42 @@
 	}
 
 	async function closeMonth() {
-		if (!confirm(`Приключване на ${monthLabel(month)}: сметки ${formatEur(total)}. След това месецът не може да се променя. Продължавате ли?`)) return;
+		if (!confirm(`Приключване на ${monthLabel(month)}: сметки ${formatEur(total)}. След това месецът се заключва. Продължавате ли?`)) return;
 		const res = await store.run([{ op: { t: 'close', month, at: new Date().toISOString(), charges: chargesForMonth(book, month) }, text: `Приключен месец: ${monthLabel(month)}` }]);
 		if (res) err = res;
 		else msg = `${monthLabel(month)} е приключен.`;
 	}
 
+	async function reopenMonth() {
+		const reason = prompt(`Защо отваряте ${monthLabel(month)}? Дяловете за месеца ще се изчислят наново по сегашните данни за имотите.`);
+		if (!reason?.trim()) return;
+		err = msg = '';
+		const res = await store.run([{ op: { t: 'reopen', month, at: new Date().toISOString(), reason }, text: `Отворен пак: ${monthLabel(month)} (${reason})` }]);
+		if (res) err = res;
+		else msg = `${monthLabel(month)} е отворен. Поправете грешката и го приключете пак.`;
+	}
+
 	// Категории
 	let catOpen = $state(false);
-	let newCat = $state<{ name: string; method: Method; kinds: UnitKind[] }>({ name: '', method: 'equal', kinds: [] });
-	async function addCategory(e: SubmitEvent) {
-		e.preventDefault();
-		if (!newCat.name.trim()) return;
-		const r: Category = { id: newId('c'), name: newCat.name.trim(), method: newCat.method, onlyKinds: newCat.kinds.length ? [...newCat.kinds] : undefined };
-		const res = await store.run([{ op: { t: 'put', c: 'categories', r }, text: `Нова категория „${r.name}“ (${METHOD[r.method]})` }]);
+	let editing = $state<Category | null>(null);
+	const who = (c: Category) =>
+		[
+			c.onlyUnits?.length ? `само ${c.onlyUnits.map(unitNo).filter(Boolean).join(', ')}` : (c.onlyKinds?.map((k) => KIND[k]).join(', ') ?? 'всички имоти'),
+			c.exceptFloors?.length ? `без етаж ${floorsText(c.exceptFloors)}` : ''
+		]
+			.filter(Boolean)
+			.join('; ');
+	async function saveCategory(c: Category) {
+		err = msg = '';
+		const isNew = !book.categories.some((x) => x.id === c.id);
+		const res = await store.run([{ op: { t: 'put', c: 'categories', r: c }, text: `${isNew ? 'Нова категория' : 'Категория'} „${c.name}“: ${METHOD[c.method].toLowerCase()}, ${who(c)}${c.decision ? `, решение ${c.decision}` : ''}` }]);
 		if (res) err = res;
-		newCat = { name: '', method: 'equal', kinds: [] };
-	}
-	async function setMethod(c: Category, method: Method) {
-		await store.run([{ op: { t: 'put', c: 'categories', r: { ...$state.snapshot(c), method } as Category }, text: `Категория „${c.name}“: ${METHOD[method]}` }]);
+		else editing = null;
 	}
 	async function delCategory(c: Category) {
 		const res = await store.run([{ op: { t: 'del', c: 'categories', id: c.id, reason: 'премахната' }, text: `Изтрита категория „${c.name}“` }]);
 		if (res) err = res;
+		else editing = null;
 	}
 </script>
 
@@ -148,7 +167,9 @@
 			<p class="muted">Няма въведени сметки за този месец.</p>
 		{/if}
 
-		{#if !closed}
+		{#if future}
+			<p class="notice">Месецът още не е започнал. Сметка се въвежда в месеца, в който е излязла.</p>
+		{:else if !closed}
 			<form class="add stack" onsubmit={add}>
 				<h3>Нова сметка</h3>
 				<div class="fields">
@@ -168,7 +189,7 @@
 							<select bind:value={neighbor} required><option value="" disabled>Изберете</option>{#each book.units as u (u.id)}<option value={u.id}>{u.number}{u.contact?.name ? `, ${u.contact.name}` : ''}</option>{/each}</select>
 						</label>
 					{/if}
-					{#if holders.length > 1}<label class="field">{paidFrom === 'neighbor' ? 'Върнал му ги' : 'Платил'}<select bind:value={holder}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>{/if}
+					{#if holders.length > 1}<label class="field">{paidFrom === 'neighbor' ? 'Върнал му ги' : 'Платил'}<select bind:value={() => holder || holders[0].id, (v) => (holder = v)}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>{/if}
 					<label class="field">№ на касовата бележка или фактурата<input bind:value={doc} placeholder="0042" /></label>
 					<label class="field">Бележка<input bind:value={note} /></label>
 				</div>
@@ -182,42 +203,47 @@
 		<h2>Приключване на месеца</h2>
 		{#if closed}
 			<p class="muted">Месецът е приключен. Дяловете са записани и не се преизчисляват.</p>
+			{#if lastClosed}
+				<p class="muted small">Има грешка? Отворете месеца, поправете я и го приключете пак. Остава записано в историята.</p>
+				<div><button class="btn small" onclick={reopenMonth}>Отвори пак {monthLabel(month)}</button></div>
+			{:else}
+				<p class="muted small">Отварят се поред, от последния приключен месец назад.</p>
+			{/if}
 		{:else}
 			<p class="muted small">Сметки за месеца: {formatEur(total)}. Плащания през месеца: {formatEur(monthPayments)}. След приключване месецът се заключва.</p>
 			{#if issues.length}<ul class="notice warn">{#each issues as i, n (n)}<li>{i.text}</li>{/each}</ul>{/if}
-			<div><button class="btn" onclick={closeMonth}>Приключи {monthLabel(month)}</button></div>
+			{#if running}<p class="muted small">Може да се приключи от последния ден на месеца нататък.</p>{/if}
+			<div><button class="btn" onclick={closeMonth} disabled={running}>Приключи {monthLabel(month)}</button></div>
 		{/if}
 	</section>
 
 	<section class="card stack">
 		<button class="btn small fit" onclick={() => (catOpen = !catOpen)}>{catOpen ? 'Скрий' : 'Покажи'} категориите и правилата</button>
 		{#if catOpen}
+			<p class="muted small">Промяна в правилото важи за всички неприключени месеци.</p>
 			<div class="tbl-wrap">
 				<table class="tbl">
-					<thead><tr><th>Категория</th><th>Как се разпределя</th><th>Само за</th><th></th></tr></thead>
+					<thead><tr><th>Категория</th><th>Как се дели</th><th>Кой плаща</th><th>Решение</th><th></th></tr></thead>
 					<tbody>
 						{#each book.categories as c (c.id)}
 							<tr>
 								<td>{c.name}</td>
-								<td><select class="inp" value={c.method} onchange={(e) => setMethod(c, e.currentTarget.value as Method)}>{#each Object.entries(METHOD) as [k, l] (k)}<option value={k}>{l}</option>{/each}</select></td>
-								<td class="muted">{c.onlyKinds?.map((k) => KIND[k]).join(', ') ?? 'всички имоти'}</td>
-								<td><button class="btn small" onclick={() => delCategory(c)}>Изтрий</button></td>
+								<td>{METHOD[c.method]}</td>
+								<td class="muted">{who(c)}</td>
+								<td class="muted">{c.decision ?? ''}</td>
+								<td><button class="btn small" onclick={() => (editing = c)}>Промени</button></td>
 							</tr>
 						{/each}
 					</tbody>
 				</table>
 			</div>
-			<form class="stack" onsubmit={addCategory}>
-				<div class="fields">
-					<label class="field">Нова категория<input bind:value={newCat.name} placeholder="Ток гаражи" /></label>
-					<label class="field">Как се разпределя<select bind:value={newCat.method}>{#each Object.entries(METHOD) as [k, l] (k)}<option value={k}>{l}</option>{/each}</select></label>
-				</div>
-				<div class="row small">
-					<span class="muted">Само за:</span>
-					{#each Object.entries(KIND) as [k, l] (k)}<label class="check small"><input type="checkbox" value={k} bind:group={newCat.kinds} /> {l}</label>{/each}
-				</div>
-				<div><button class="btn">Добави категория</button></div>
-			</form>
+			{#if editing}
+				{#key editing.id}
+					<CategoryForm category={editing} units={book.units} {kinds} onsave={saveCategory} oncancel={() => (editing = null)} ondelete={catName.has(editing.id) ? () => editing && delCategory(editing) : undefined} />
+				{/key}
+			{:else}
+				<div><button class="btn small" onclick={() => (editing = { id: newId('c'), name: '', method: 'equal' })}>+ Категория</button></div>
+			{/if}
 		{/if}
 	</section>
 </div>
