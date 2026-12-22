@@ -1,5 +1,6 @@
 <script lang="ts">
-	import type { Category, Method, Unit, UnitKind } from '../core/types.ts';
+	import { GROUP_LABEL, guessGroup } from '../core/report.ts';
+	import type { Category, Method, ReportGroup, Unit, UnitKind } from '../core/types.ts';
 	import { floorsText, METHOD, parseFloors } from './labels.ts';
 	import KindPicker from './KindPicker.svelte';
 
@@ -42,6 +43,7 @@
 		<label class="field">Как се дели<select bind:value={c.method}>{#each Object.entries(METHOD) as [k, l] (k)}<option value={k as Method}>{l}</option>{/each}</select></label>
 		<label class="field">Етажи, които не плащат<input bind:value={floors} placeholder="напр. 1" /></label>
 		<label class="field">Решение на общото събрание<input bind:value={c.decision} placeholder="№ 3 от 12.01.2027" /></label>
+		<label class="field">Ред в месечния отчет<select bind:value={() => c.group ?? '', (v) => (c.group = (v || undefined) as ReportGroup | undefined)}><option value="">По името: {GROUP_LABEL[guessGroup(c.name)]}</option>{#each Object.entries(GROUP_LABEL) as [k, l] (k)}<option value={k}>{l}</option>{/each}</select></label>
 	</div>
 	<div class="row"><span class="muted small">Плащат я:</span><KindPicker {kinds} bind:value={c.onlyKinds} label="Видове имоти за {c.name}" /></div>
 	<label class="check small"><input type="checkbox" bind:checked={some} /> Само избрани имоти</label>

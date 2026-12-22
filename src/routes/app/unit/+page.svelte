@@ -138,6 +138,7 @@
 			{/if}
 			<div class="row">
 				<a class="btn primary" href="{resolve('/app/payments')}?unit={unit.id}">+ Плащане</a>
+				<a class="btn" href="{resolve('/app/report')}?unit={unit.id}">Извлечение</a>
 				<a class="btn" href={resolve('/app/units')}>Към имотите</a>
 			</div>
 		</section>

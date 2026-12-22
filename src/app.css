@@ -246,6 +246,9 @@ fieldset {
 }
 
 /* Печат само на един елемент — виж ui/print.ts */
+@page {
+	margin: 14mm;
+}
 @media print {
 	body.printing > :not(#print) {
 		display: none !important;

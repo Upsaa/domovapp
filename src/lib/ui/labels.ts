@@ -1,7 +1,8 @@
 import { formatEur } from '../core/money.ts';
-import { monthLabel } from '../core/months.ts';
+import { lastDayOf, monthLabel } from '../core/months.ts';
+import type { Statement } from '../core/report.ts';
 import { fundAt, sharesAt, unitAt, type SharesRule, type UnitState } from '../core/timeline.ts';
-import type { Category, FundMethod, FundSettings, Method, Occupancy, Settings, ShareTo, Unit, UnitKind } from '../core/types.ts';
+import type { Book, Category, FundMethod, FundSettings, Method, Occupancy, Settings, ShareTo, Unit, UnitKind } from '../core/types.ts';
 import type { Status } from '../core/ledger.ts';
 
 export const KIND: Record<UnitKind, string> = {
@@ -55,6 +56,27 @@ export const STATUS_SIGN: Record<Status, string> = { paid: '✓', owes: '!', exe
 /** Дата като "5.12.2026". */
 export const dateBg = (iso: string) => new Date(iso.length === 10 ? `${iso}T12:00:00` : iso).toLocaleDateString('bg-BG');
 export { todayIso } from '../core/months.ts';
+
+/** „7“ или „7 (вх. А)“, ако входовете са повече. */
+export const unitLabel = (book: Book, u: Unit) => `${u.number}${book.entrances.length > 1 ? ` (вх. ${book.entrances.find((e) => e.id === u.entranceId)?.name})` : ''}`;
+
+/** Извлечението като кратък текст за съобщение (RG-53). */
+export function statementText(book: Book, month: string, s: Statement): string {
+	const share = (b: Statement['bills'][number]) => [...b.shares.values()].reduce((t, x) => t + x.amount, 0);
+	const fund = [...s.fund.values()].reduce((t, x) => t + x, 0);
+	return [
+		`${book.settings.name}, ${monthLabel(month)}`,
+		`${s.units.length > 1 ? 'Имоти' : 'Имот'} ${s.units.map((u) => unitLabel(book, u)).join(', ')}`,
+		'',
+		`Отпреди: ${formatEur(s.opening, { sign: true })}`,
+		...(s.paid ? [`Платено: ${formatEur(s.paid, { sign: true })}`] : []),
+		`Дял за месеца: ${formatEur(s.charged)}`,
+		...s.bills.filter((b) => b.shares.size).map((b) => `  ${b.name}: ${formatEur(share(b))} от ${formatEur(b.total)}`),
+		...(fund ? [`  Фонд „Ремонт“: ${formatEur(fund)}`] : []),
+		...(s.moved ? [`Остава на бившия собственик: ${formatEur(s.moved, { sign: true })}`] : []),
+		`Сметка към ${dateBg(lastDayOf(month))}: ${formatEur(s.closing, { sign: true })}${s.closing < 0 ? ' (дължите)' : s.closing > 0 ? ' (платено напред)' : ''}`
+	].join('\n');
+}
 
 /** Имената на месеците: MONTH_NAMES[6] = "юни". */
 export const MONTH_NAMES = ['', 'януари', 'февруари', 'март', 'април', 'май', 'юни', 'юли', 'август', 'септември', 'октомври', 'ноември', 'декември'];

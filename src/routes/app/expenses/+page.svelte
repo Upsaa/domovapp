@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import { cashShare, chargesForMonth, checks, hasFund, unpaidExpenses } from '#lib/core/ledger.ts';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
 	import { addMonths, lastDayOf, monthLabel, monthOf } from '#lib/core/months.ts';
@@ -153,7 +154,7 @@
 		if (old) {
 			const cur = $state.snapshot(old) as Category;
 			const rule = diff(categoryAt(cur, ruleFrom), c, CATEGORY_RULE);
-			r = changeCategory({ ...cur, name: c.name }, rule, ruleFrom, book.settings.startMonth);
+			r = changeCategory({ ...cur, name: c.name, group: c.group }, rule, ruleFrom, book.settings.startMonth);
 			if (Object.keys(rule).length && ruleFrom > book.settings.startMonth) since = `, от ${monthLabel(ruleFrom)}`;
 		}
 		const res = await store.run([{ op: { t: 'put', c: 'categories', r }, text: `${old ? 'Категория' : 'Нова категория'} „${c.name}“: ${METHOD[c.method].toLowerCase()}, ${who(c)}${c.decision ? `, решение ${c.decision}` : ''}${since}` }]);
@@ -263,6 +264,7 @@
 				</div>
 				<label class="check"><input type="checkbox" bind:checked={unpaid} /> {paidFrom === 'neighbor' ? 'Още не са му върнати' : 'Още не е платена'}</label>
 				{#if unpaid}<p class="muted small">Сумата се дели между имотите за {monthLabel(month)}, но касата не намалява, докато не я отбележите като платена.</p>{/if}
+				{#if paidFrom === 'fund'}<p class="muted small">Плаща се от събраното във фонда и не се дели пак между имотите. Ако фондът не стига, изберете „Касата“.</p>{/if}
 				{#if paidFrom === 'neighbor'}<p class="muted small">Съседът дава касовата бележка, касата му връща парите. Разходът се дели между всички като обикновена сметка.</p>{/if}
 				<div><button class="btn primary">Добави сметката</button></div>
 			</form>
@@ -273,6 +275,7 @@
 		<h2>Приключване на месеца</h2>
 		{#if closed}
 			<p class="muted">Месецът е приключен. Дяловете са записани и не се преизчисляват.</p>
+			<div><a class="btn primary" href="{resolve('/app/report')}?m={month}">Отчет за {monthLabel(month)}</a></div>
 			{#if lastClosed}
 				<p class="muted small">Има грешка? Отворете месеца, поправете я и го приключете пак. Остава записано в историята.</p>
 				<div><button class="btn small" onclick={reopenMonth}>Отвори пак {monthLabel(month)}</button></div>

@@ -62,6 +62,18 @@
 				{#if hasFund(book)}<p class="hint">Във фонд „Ремонт“: {formatEur(s.fund.inHand)}{s.fund.missing ? ` · дължат се още ${formatEur(s.fund.missing)}` : ''}</p>{/if}
 				{#if unpaid.length}<p class="hint"><a href={resolve('/app/expenses')}>Чакат плащане {unpaid.length === 1 ? '1 сметка' : `${unpaid.length} сметки`}: {formatEur(unpaid.reduce((t, x) => t + x.amount, 0))}</a></p>{/if}
 				{#if s.cashShare}<p class="hint">Поети от касата през {year}: {formatEur(s.cashShare)} (дял на имотите, които не плащат)</p>{/if}
+				<details>
+					<summary>Чии са парите</summary>
+					<dl>
+						<dt>Платено напред от имотите</dt><dd>{formatEur(s.whose.ahead)}</dd>
+						{#if s.whose.owes}<dt>Още дължат</dt><dd>{formatEur(-s.whose.owes)}</dd>{/if}
+						{#if s.whose.fund}<dt>Фонд „Ремонт“{s.fund.missing ? ' (с дължимото)' : ''}</dt><dd>{formatEur(s.whose.fund)}</dd>{/if}
+						{#if s.whose.former}<dt>Бивши собственици</dt><dd>{formatEur(s.whose.former)}</dd>{/if}
+						{#if s.whose.waiting}<dt>За неплатени сметки</dt><dd>{formatEur(s.whose.waiting)}</dd>{/if}
+						<dt>Общи пари</dt><dd>{formatEur(s.whose.common)}</dd>
+					</dl>
+					<p>{s.whose.common < 0 ? 'Общите пари са на минус. Разликата засега е покрита с парите, внесени напред от съседите.' : 'Общите пари са от началото и от други приходи, без поетото от касата.'}</p>
+				</details>
 				{#if s.cash < 0}<p class="hint">На минус е, защото платилите са {s.share.paidPct}% от имотите.</p>{/if}
 			</section>
 			<section class="card">
@@ -146,6 +158,30 @@
 	}
 	.cash a {
 		color: #fff;
+	}
+	.cash details {
+		margin-top: 8px;
+		font-size: 14px;
+		color: #e2f3f3;
+	}
+	.cash summary {
+		cursor: pointer;
+	}
+	.cash dl {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		gap: 4px 10px;
+		margin: 8px 0;
+	}
+	.cash dd {
+		margin: 0;
+		text-align: right;
+		white-space: nowrap;
+		font-variant-numeric: tabular-nums;
+	}
+	.cash details p {
+		margin: 0;
+		font-size: 13px;
 	}
 	.big {
 		margin: 0;

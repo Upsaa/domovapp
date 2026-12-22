@@ -12,6 +12,7 @@ import type {
 	Entrance,
 	Expense,
 	Holder,
+	Income,
 	Month,
 	OwnerChange,
 	Payment,
@@ -20,13 +21,13 @@ import type {
 	Unit
 } from './types.ts';
 
-export type Coll = 'buildings' | 'entrances' | 'units' | 'categories' | 'expenses' | 'payments' | 'transfers' | 'ownerChanges';
+export type Coll = 'buildings' | 'entrances' | 'units' | 'categories' | 'expenses' | 'payments' | 'transfers' | 'incomes' | 'ownerChanges';
 type RecordOf<C extends Coll> = Book[C][number];
 
 export type Op =
 	| { t: 'init'; settings: Settings }
 	| { t: 'settings'; settings: Partial<Settings> }
-	| { t: 'put'; c: Coll; r: Building | Entrance | Unit | Category | Expense | Payment | Transfer | OwnerChange }
+	| { t: 'put'; c: Coll; r: Building | Entrance | Unit | Category | Expense | Payment | Transfer | Income | OwnerChange }
 	| { t: 'del'; c: Coll; id: string; reason?: string }
 	| { t: 'reverse'; id: string; reason: string; at: string }
 	| { t: 'close'; month: Month; at: string; charges: Charge[] }
@@ -45,9 +46,10 @@ export interface Entry {
  * 3: общ собственик, фонд отделно или включен, етажи без категория, отваряне на месец.
  * 4: промени „от месец“, дата на разхода и неплатени сметки, вноска „за година“,
  *    контактите са извън историята.
- * 5: кой поема дела на тези, които не плащат; дял за касата в приключен месец. Чете и старите.
+ * 5: кой поема дела на тези, които не плащат; дял за касата в приключен месец.
+ * 6: други приходи, ред в месечния отчет. Чете и старите.
  */
-export const FORMAT_VERSION = 5;
+export const FORMAT_VERSION = 6;
 
 /** Ако не е избрано друго, парите са у домоуправителя. */
 export const DEFAULT_HOLDER: Holder = { id: 'main', name: 'Домоуправител' };
@@ -71,6 +73,7 @@ export function emptyBook(settings: Settings): Book {
 		expenses: [],
 		payments: [],
 		transfers: [],
+		incomes: [],
 		ownerChanges: [],
 		closures: []
 	};
@@ -84,7 +87,7 @@ export function isClosed(book: Book, month: Month): boolean {
 function monthOfRecord(c: Coll, rec: object): Month | null {
 	const r = rec as { month?: string; date?: string };
 	if (c === 'expenses' && r.month) return r.month;
-	if ((c === 'payments' || c === 'transfers' || c === 'ownerChanges') && r.date) return monthOf(r.date);
+	if ((c === 'payments' || c === 'transfers' || c === 'incomes' || c === 'ownerChanges') && r.date) return monthOf(r.date);
 	return null;
 }
 
@@ -118,15 +121,15 @@ export function check(book: Book | null, op: Op, today?: string): string | null 
 		}
 		if (op.t === 'del' && op.c === 'payments') return 'Плащане не се изтрива — сторнира се с причина.';
 		if (op.t === 'put' && op.c === 'payments' && existing) return 'Плащане не се променя — сторнира се и се въвежда ново.';
-		if (op.t === 'put' && (op.c === 'expenses' || op.c === 'payments' || op.c === 'transfers')) {
-			const amount = (op.r as Expense | Payment | Transfer).amount;
+		if (op.t === 'put' && (op.c === 'expenses' || op.c === 'payments' || op.c === 'transfers' || op.c === 'incomes')) {
+			const amount = (op.r as Expense | Payment | Transfer | Income).amount;
 			if (!Number.isInteger(amount) || amount <= 0) return 'Сумата трябва да е по-голяма от нула.';
 		}
 		if (op.t === 'put') {
 			const err = checkRecord(book, op.c, op.r, existing);
 			if (err) return err;
 		}
-		if (op.t === 'del' && (op.c === 'transfers' || op.c === 'ownerChanges') && !op.reason) return 'Нужна е причина.';
+		if (op.t === 'del' && (op.c === 'transfers' || op.c === 'incomes' || op.c === 'ownerChanges') && !op.reason) return 'Нужна е причина.';
 		if (op.t === 'del' && op.c === 'ownerChanges' && (existing as OwnerChange).settled)
 			return 'Сметката на бившия собственик е уредена. Смяната не може да се изтрие.';
 		if (op.t === 'del' && op.c === 'units') {
@@ -239,6 +242,12 @@ function checkRecord(book: Book, c: Coll, rec: object, existing: object | undefi
 		if (t.from === t.to) return 'Изберете двама различни души.';
 		if (existing) return 'Предаването не се променя — изтрийте го с причина и въведете ново.';
 	}
+	if (c === 'incomes') {
+		const i = rec as Income;
+		if (badHolder(i.holder)) return 'Няма такъв човек, у когото са парите.';
+		if (i.toFund && book.settings.fund.method === 'off') return 'Няма фонд „Ремонт“.';
+		if (existing) return 'Приходът не се променя — изтрийте го с причина и въведете нов.';
+	}
 	if (c === 'ownerChanges') {
 		const o = rec as OwnerChange;
 		if (!hasUnit(o.unitId)) return 'Няма такъв имот.';
@@ -264,7 +273,8 @@ function checkRecord(book: Book, c: Coll, rec: object, existing: object | undefi
 
 /** Разликата е само в това дали, кога и от кого е платена сметката. */
 function onlyPays(before: Expense, after: Expense): boolean {
-	if (!!before.unpaid === !!after.unpaid) return false;
+	// Платеното от фонда не се дели между имотите (RG-49), затова смяната му променя дяловете.
+	if (!!before.unpaid === !!after.unpaid || before.paid.from !== after.paid.from) return false;
 	const rest = (e: Expense) => JSON.stringify({ ...e, unpaid: undefined, paidOn: undefined, doc: undefined, paid: undefined });
 	return rest(before) === rest(after);
 }
@@ -277,6 +287,7 @@ function usedHolders(book: Book): Set<string> {
 	for (const p of book.payments) used.add(p.holder ?? first);
 	for (const e of book.expenses) if (e.paid.from !== 'unit') used.add(e.paid.holder ?? first);
 	for (const t of book.transfers) used.add(t.from).add(t.to);
+	for (const i of book.incomes) used.add(i.holder ?? first);
 	for (const o of book.ownerChanges) if (o.settled) used.add(o.settled.holder ?? first);
 	return used;
 }

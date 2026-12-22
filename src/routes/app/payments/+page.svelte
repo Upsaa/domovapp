@@ -4,7 +4,8 @@
 	import { formatEur, parseEur } from '#lib/core/money.ts';
 	import { monthOf } from '#lib/core/months.ts';
 	import { holderOrFirst, holdersOf, isClosed, newId, nextReceipt, type Op } from '#lib/core/ops.ts';
-	import type { Payment, Transfer } from '#lib/core/types.ts';
+	import { INCOME } from '#lib/core/report.ts';
+	import type { Income, IncomeKind, Payment, Transfer } from '#lib/core/types.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import { dateBg, eurInput, todayIso } from '#lib/ui/labels.ts';
 	import Receipt from '#lib/ui/Receipt.svelte';
@@ -120,6 +121,35 @@
 		if (res) err = res;
 	}
 
+	// Приход, който не е вноска на имот (RG-51)
+	let iKind = $state<IncomeKind>('rent');
+	let iAmount = $state('');
+	let iDate = $state(todayIso());
+	let iHolder = $state('');
+	let iFund = $state(false);
+	let iNote = $state('');
+	let iErr = $state('');
+	async function income(e: SubmitEvent) {
+		e.preventDefault();
+		iErr = '';
+		let amount = 0;
+		try {
+			amount = parseEur(iAmount);
+		} catch (x) {
+			return (iErr = (x as Error).message);
+		}
+		const r: Income = { id: newId('i'), date: iDate, kind: iKind, amount, toFund: iFund || undefined, holder: holders.length > 1 ? iHolder || holders[0].id : undefined, note: iNote.trim() || undefined };
+		const res = await store.run([{ op: { t: 'put', c: 'incomes', r }, text: `${INCOME[iKind]}: ${formatEur(amount)}${iFund ? ' във фонд „Ремонт“' : ''}${r.note ? ` (${r.note})` : ''}` }]);
+		if (res) return (iErr = res);
+		iAmount = iNote = '';
+	}
+	async function delIncome(i: Income) {
+		const reason = prompt(`Защо изтривате прихода ${formatEur(i.amount)}?`);
+		if (!reason) return;
+		const res = await store.run([{ op: { t: 'del', c: 'incomes', id: i.id, reason }, text: `Изтрит приход ${INCOME[i.kind].toLowerCase()} ${formatEur(i.amount)} (${reason})` }]);
+		if (res) iErr = res;
+	}
+
 	// Предаване на пари между домоуправител и касиер (RG-20).
 	let tFrom = $state('');
 	let tTo = $state('');
@@ -230,6 +260,33 @@
 				</div>
 			{:else}
 				<p class="muted">Още няма плащания.</p>
+			{/if}
+		</section>
+
+		<section class="card stack">
+			<h2>Друг приход</h2>
+			<p class="muted small">Пари, които не са вноска на имот: наем, реклама, дарение, субсидия. Влизат в касата, а не в нечия лична сметка.</p>
+			<form class="stack" onsubmit={income}>
+				<div class="fields">
+					<label class="field">От какво<select bind:value={iKind}>{#each Object.entries(INCOME) as [k, l] (k)}<option value={k}>{l}</option>{/each}</select></label>
+					<label class="field">Сума (€)<input inputmode="decimal" bind:value={iAmount} required /></label>
+					<label class="field">Дата<input type="date" bind:value={iDate} max={todayIso()} required /></label>
+					{#if holders.length > 1}<label class="field">Прибрал<select bind:value={() => iHolder || holders[0].id, (v) => (iHolder = v)}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>{/if}
+				</div>
+				<label class="field">Бележка (вижда се в отчета)<input bind:value={iNote} placeholder="антена на покрива" /></label>
+				{#if book.settings.fund.method !== 'off'}<label class="check small"><input type="checkbox" bind:checked={iFund} /> Отива във фонд „Ремонт“</label>{/if}
+				{#if iErr}<p class="notice err">{iErr}</p>{/if}
+				<div><button class="btn">Запиши прихода</button></div>
+			</form>
+			{#if book.incomes.length}
+				<ul class="plain">
+					{#each [...book.incomes].reverse() as i (i.id)}
+						<li class="spread">
+							<span>{dateBg(i.date)}: {INCOME[i.kind]}{i.note ? ` (${i.note})` : ''}{i.toFund ? ', във фонда' : ''}</span>
+							<span class="row"><strong class="num">{formatEur(i.amount)}</strong>{#if !isClosed(book, monthOf(i.date))}<button class="btn small" onclick={() => delIncome(i)}>Изтрий</button>{/if}</span>
+						</li>
+					{/each}
+				</ul>
 			{/if}
 		</section>
 

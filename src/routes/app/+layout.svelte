@@ -30,6 +30,7 @@
 		{ href: '/app/units', label: 'Имоти' },
 		{ href: '/app/expenses', label: 'Сметки' },
 		{ href: '/app/payments', label: 'Плащания' },
+		{ href: '/app/report', label: 'Отчети' },
 		{ href: '/app/history', label: 'История' },
 		{ href: '/app/settings', label: 'Настройки' }
 	] as const;

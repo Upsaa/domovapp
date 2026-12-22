@@ -21,7 +21,7 @@ export function weightOf(unit: Unit, method: Method): number {
 	}
 }
 
-function inScope(book: Book, unit: Unit, scope: Scope): boolean {
+export function inScope(book: Book, unit: Unit, scope: Scope): boolean {
 	if (scope.level === 'all') return true;
 	if (scope.level === 'entrance') return unit.entranceId === scope.id;
 	const entrance = book.entrances.find((e) => e.id === unit.entranceId);
@@ -127,7 +127,8 @@ export function chargesForMonth(book: Book, month: Month, withFund = true): Char
 		const current = categories.get(e.categoryId);
 		if (!current) continue;
 		const cat = categoryAt(current, month);
-		if (cat.method === 'none') continue;
+		// Платеното от фонда вече е събрано с вноските за него — не се дели втори път (RG-49).
+		if (cat.method === 'none' || e.paid.from === 'fund') continue;
 		out.push(
 			...spread(e.amount, sharers(book, e, cat), (u) => weightOf(u, cat.method), {
 				month,
@@ -275,6 +276,7 @@ export function cashByHolder(book: Book): Map<string, Cents> {
 	add(st.openingHolder, st.openingCash);
 	for (const p of book.payments) if (!p.reversed) add(p.holder, p.amount);
 	for (const e of book.expenses) if (e.paid.from !== 'unit' && !e.unpaid) add(e.paid.holder, -e.amount);
+	for (const i of book.incomes) add(i.holder, i.amount);
 	for (const t of book.transfers) {
 		add(t.from, -t.amount);
 		add(t.to, t.amount);
@@ -399,9 +401,11 @@ export interface FundState {
 	/** От начисленото: внесено и още дължимо. */
 	collected: Cents;
 	missing: Cents;
+	/** Други приходи, насочени към фонда (RG-51). */
+	other: Cents;
 	/** Разходи, платени от фонда. */
 	spent: Cents;
-	/** Парите във фонда сега: opening + collected − spent. */
+	/** Парите във фонда сега: opening + collected + other − spent. */
 	inHand: Cents;
 }
 
@@ -437,7 +441,38 @@ export function fundState(book: Book, byUnit: Map<string, Account> = accounts(bo
 		}
 	}
 	if (!separate) collected = charged - missing;
-	return { opening, charged, collected, missing, spent, inHand: opening + collected - spent };
+	const other = book.incomes.reduce((s, i) => s + (i.toFund ? i.amount : 0), 0);
+	return { opening, charged, collected, missing, other, spent, inHand: opening + collected + other - spent };
+}
+
+/** Чии са парите в касата (RG-52). Сборът е точно касата: ahead − owes + fund + former + waiting + common. */
+export interface CashOwners {
+	/** Платено напред от имотите. */
+	ahead: Cents;
+	/** Още дължат. */
+	owes: Cents;
+	/** Фондът, заедно с дължимото за него (то е в owes). */
+	fund: Cents;
+	/** Неуредени сметки на бивши собственици: + за връщане, − дълг. */
+	former: Cents;
+	/** За сметки, които са разделени, но още не са платени. */
+	waiting: Cents;
+	/** Общи пари: от началото и други приходи, минус поетото от касата. */
+	common: Cents;
+}
+
+export function cashOwners(book: Book, byUnit: Map<string, Account>): CashOwners {
+	let ahead = 0;
+	let owes = 0;
+	for (const a of byUnit.values()) {
+		if (a.balance > 0) ahead += a.balance;
+		else owes -= a.balance;
+	}
+	const f = fundState(book, byUnit);
+	const fund = f.opening + f.charged + f.other - f.spent;
+	const former = formerAccounts(book).reduce((s, x) => s + x.balance, 0);
+	const waiting = book.expenses.reduce((s, e) => s + (e.unpaid && e.paid.from !== 'fund' ? e.amount : 0), 0);
+	return { ahead, owes, fund, former, waiting, common: cashOnHand(book) - ahead + owes - fund - former - waiting };
 }
 
 /** Ред от плащане: имот, сума, само за фонда или не. */
@@ -508,7 +543,7 @@ export function checks(book: Book, month?: Month, today: Date = new Date()): Iss
 			issues.push({ text: `Разход без категория (${e.month}).` });
 			continue;
 		}
-		if (cat.method === 'none') continue;
+		if (cat.method === 'none' || (e.paid.from === 'fund' && !book.closures.some((c) => c.month === e.month))) continue;
 		if (cat.method === 'idealParts' && !book.closures.some((c) => c.month === e.month)) {
 			const all = sharers(book, e, cat).map((x) => x.unit);
 			const none = all.filter((u) => !u.idealPart);
@@ -538,6 +573,7 @@ export function summarize(book: Book) {
 		cashByHolder: cashByHolder(book),
 		share: paidShare(book, byUnit),
 		former: formerAccounts(book),
+		whose: cashOwners(book, byUnit),
 		fund: fundState(book, byUnit),
 		owners,
 		owingCount: owing.length,

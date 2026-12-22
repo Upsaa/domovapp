@@ -78,9 +78,14 @@ export interface Category {
 	exceptFloors?: number[];
 	/** Решение на общото събрание, когато правилото се различава от закона. */
 	decision?: string;
+	/** Ред в официалния месечен отчет (RG-50). Без избор — по името. */
+	group?: ReportGroup;
 	/** Правилото преди всяка промяна „от месец“ (RG-39). */
 	past?: Array<Past<CategoryRule>>;
 }
+
+/** Редовете за разходи в образеца по чл. 23, ал. 1, т. 3а от ЗУЕС: раздел.точка. */
+export type ReportGroup = '1.1' | '1.2' | '1.3' | '1.4' | '1.5' | '2.1' | '2.2' | '2.3' | '2.4' | '2.5' | '2.6' | '2.7' | '3.1' | '3.2' | '3.3' | '3.4' | '3.5' | '3.6' | '4.1' | '4.2' | '4.3' | '4.4' | '5';
 
 export type Scope =
 	| { level: 'all' }
@@ -134,6 +139,21 @@ export interface Payment {
 	/** За коя година е годишната вноска, ако не е тази на датата (RG-42). */
 	forYear?: number;
 	reversed?: { reason: string; at: string };
+}
+
+export type IncomeKind = 'rent' | 'ads' | 'grant' | 'loan' | 'energy' | 'donation' | 'other';
+
+/** Приход, който не е вноска на имот: наем, реклама, дарение (RG-51). Не влиза в лична сметка. */
+export interface Income {
+	id: string;
+	date: string;
+	kind: IncomeKind;
+	amount: Cents;
+	/** Отива във фонд „Ремонт“, а не в общите пари. */
+	toFund?: boolean;
+	holder?: string;
+	doc?: string;
+	note?: string;
 }
 
 /** Човек, у когото физически са парите на входа: домоуправител, касиер (RG-20). */
@@ -270,6 +290,7 @@ export interface Book {
 	expenses: Expense[];
 	payments: Payment[];
 	transfers: Transfer[];
+	incomes: Income[];
 	ownerChanges: OwnerChange[];
 	closures: Closure[];
 }
