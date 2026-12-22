@@ -125,7 +125,7 @@
 <div class="wrap narrow">
 	<header class="spread top"><Brand /><a class="btn" href={resolve('/')}>Отказ</a></header>
 	<h1 class="title">Нова етажна собственост</h1>
-	<p class="muted">Попълнете основното. Всичко може да се промени и по-късно. Данните остават само в този браузър. Имате таблица? <a href={resolve('/import')}>Импорт от Excel</a></p>
+	<p class="muted">Попълнете основното. Всичко може да се промени и по-късно. Данните остават само в този браузър. Имате данни в Excel или друго приложение? <a href={resolve('/import')}>Внесете ги</a></p>
 
 	<form class="stack" onsubmit={create}>
 		<section class="card stack">

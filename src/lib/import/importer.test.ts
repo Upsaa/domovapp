@@ -3,6 +3,7 @@ import { strToU8, zipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import { accounts, allCharges, cashByHolder, cashOnHand, chargesForMonth, fundState } from '../core/ledger.ts';
 import { replay } from '../core/ops.ts';
+import { unitAt } from '../core/timeline.ts';
 import { DEFAULT_CATEGORIES, toEntries } from '../core/setup.ts';
 import { COLUMNS, FIELDS, importBook, type ImportResult } from './importer.ts';
 import { readXlsx, type Cell, type Sheet } from './xlsx.ts';
@@ -26,7 +27,7 @@ const bal = (r: ImportResult, n: string) => accounts(r.book!, allCharges(r.book!
 
 describe('шаблонът (RG-26)', () => {
 	it('има точно листовете, колоните и полетата, които импортът чете', () => {
-		const sheets = file('domovapp-shablon-v0.3.xlsx');
+		const sheets = file('domovapp-shablon.xlsx');
 		const strip = (c: Cell) => String(c).replace(/ \*$/, '');
 		for (const [name, cols] of Object.entries(COLUMNS)) {
 			const s = sheets.find((x) => x.name === name)!;
@@ -36,13 +37,13 @@ describe('шаблонът (RG-26)', () => {
 		expect(sheets.flatMap((s) => s.rows.flat()).filter((c) => c === 'Валута')).toEqual([]);
 	});
 	it('празният шаблон казва какво липсва, а не гърми', () => {
-		const r = importBook(file('domovapp-shablon-v0.3.xlsx'), TODAY);
+		const r = importBook(file('domovapp-shablon.xlsx'), TODAY);
 		expect(r.ok).toBe(false);
 		expect(texts(r)).toHaveLength(3);
 		expect(r.issues.some((i) => /не е от шаблона|Не намирам/.test(i.text))).toBe(false);
 	});
 	it('всяка стойност от „Списъци“ се разбира', () => {
-		const lists = file('domovapp-shablon-v0.3.xlsx').find((s) => s.name === 'Списъци')!;
+		const lists = file('domovapp-shablon.xlsx').find((s) => s.name === 'Списъци')!;
 		const col = (t: string) => lists.rows.slice(1).map((r) => r[lists.rows[0].indexOf(t)]).filter((c) => c !== null && c !== undefined);
 		const kinds = col('Вид имот');
 		expect(texts(book({ Обекти: kinds.map((k, i) => ['Блок', 'А', i + 1, k, 1]) }))).toEqual([]);
@@ -56,32 +57,34 @@ describe('шаблонът (RG-26)', () => {
 		}
 		for (const m of col('При продажба')) expect(texts(book({}, { 'При продажба на имот сметката': m }))).toEqual([]);
 		const who = col('При кого');
-		expect(texts(book({ Плащания: who.flatMap((h, i) => col('Начин').map((m, j) => [{ date: `2026-10-0${i * 2 + j + 1}` }, null, null, 1, 5, null, m, h])) }, { 'Има касиер': 'Да' }))).toEqual([]);
-		expect(texts(book({ Разходи: col('Кой плати').map((p) => ['2026-10', 'Други', 5, null, null, null, p, p === 'Съсед' ? 1 : null]) }))).toEqual([]);
+		expect(texts(book({ Плащания: who.flatMap((h, i) => col('Начин').map((m, j) => [{ date: `2026-10-0${i * 2 + j + 1}` }, null, null, 1, 5, null, null, m, h])) }, { 'Има касиер': 'Да' }))).toEqual([]);
+		expect(texts(book({ Разходи: col('Кой плати').map((p) => ['2026-10', 'Други', 5, null, null, null, null, p, p === 'Съсед' ? 1 : null]) }))).toEqual([]);
 	});
 	it('категориите в празния шаблон са обичайните на Domovapp', () => {
-		const rows = file('domovapp-shablon-v0.3.xlsx').find((s) => s.name === 'Категории')!.rows.slice(2);
+		const rows = file('domovapp-shablon.xlsx').find((s) => s.name === 'Категории')!.rows.slice(2);
 		expect(rows.map((r) => r[0])).toEqual(DEFAULT_CATEGORIES.map((c) => c.name));
 	});
 });
 
 describe('попълненият пример', () => {
-	const r = importBook(file('domovapp-primer-v0.3.xlsx'), TODAY);
+	const r = importBook(file('domovapp-primer-popalnen.xlsx'), TODAY);
 	const b = r.book!;
 	const unit = (e: string, n: string) => b.units.find((u) => u.number === n && b.entrances.find((x) => x.id === u.entranceId)!.name === e)!;
 	it('се внася без грешки и предупреждения', () => {
 		expect(r.issues.filter((i) => i.level !== 'info')).toEqual([]);
 		expect(r.ok).toBe(true);
-		expect([b.buildings.length, b.entrances.length, b.units.length, b.expenses.length, b.payments.length]).toEqual([1, 2, 14, 15, 10]);
+		expect([b.buildings.length, b.entrances.length, b.units.length, b.expenses.length, b.payments.length]).toEqual([1, 2, 14, 16, 11]);
 	});
 	it('дневникът дава същата книга', () => {
 		expect(replay(toEntries(r.items))).toEqual(b);
 	});
 	it('касата и фондът се връзват до цент', () => {
 		const exp = 3 * 960 + 685 + 740 + 791 + 3 * 3500 + 3 * 4000 + 321 + 480 + 6000;
-		expect(cashOnHand(b)).toBe(21460 + 39700 - exp);
+		expect(cashOnHand(b)).toBe(21460 + 39700 + 7000 - exp);
 		expect([...cashByHolder(b).values()].reduce((s, v) => s + v, 0)).toBe(cashOnHand(b));
 		const f = fundState(b, accounts(b, allCharges(b, '2026-12')));
+		expect(b.expenses.filter((e) => e.unpaid).map((e) => e.amount)).toEqual([340]);
+		expect(b.payments.at(-1)!.forYear).toBe(2027);
 		// 12 апартамента без освободения; гаражите не плащат фонда.
 		expect([f.charged, f.spent, f.opening]).toEqual([11 * 300 * 3, 6000, 6000]);
 		expect(f.inHand).toBe(6000 + f.charged - f.missing - 6000);
@@ -96,9 +99,13 @@ describe('попълненият пример', () => {
 		expect(unit('А', 'Г1').owner).toBe(unit('А', '5').owner);
 		expect(unit('А', 'Г1').owner).toBeTruthy();
 		expect(nov.some((c) => c.unitId === unit('Б', '6').id)).toBe(false);
+		// Ап. 5 във вход Б е освободен от почистване само за ноември.
+		const clean = (m: string) => chargesForMonth(b, m).some((c) => c.unitId === unit('Б', '5').id && c.categoryId === b.categories.find((x) => x.name === 'Почистване')!.id);
+		expect(['2026-10', '2026-11', '2026-12'].map(clean)).toEqual([true, false, true]);
 		expect(unit('А', '3').opening).toBe(-2000);
 		expect(unit('Б', '4').opening).toBe(800);
-		expect(unit('А', '1').contact?.name).toBe('Примерен собственик');
+		expect(unit('А', '1').contact?.name).toBe('Иван Примеров');
+		expect(b.units.every((u) => u.contact?.name && /^0000 /.test(u.contact.phone!))).toBe(true);
 		expect(b.expenses.find((e) => e.doc === '0042')!.paid).toEqual({ from: 'cash', holder: 'main', refundTo: unit('А', '2').id });
 	});
 });
@@ -155,20 +162,22 @@ describe('проверки при импорт (RG-27…RG-31)', () => {
 		expect(book({ 'Начални салда': [[null, null, 1, -12.5]] }).ok).toBe(false);
 		expect(book({ 'Начални салда': [[null, null, 1, 5, 5]] }).ok).toBe(false);
 	});
-	it('освобождаване само за част от месеците спира импорта, вместо да сметне грешно', () => {
+	it('освобождаване само за част от месеците важи само за тях (RG-39)', () => {
 		const ex = (from: Cell, to: Cell) => book({ Освобождавания: [[null, null, 1, 'Всичко', 'Домоуправител', from, to]] });
 		expect(ex(null, null).book!.units[0].exempt).toEqual({ reason: 'Домоуправител' });
 		expect(ex('2026-01', null).ok).toBe(true);
-		expect(ex('2026-11', null).ok).toBe(false);
-		expect(ex(null, '2026-11').ok).toBe(false);
-		expect(texts(ex(null, '2027-12'), 'warn')).toHaveLength(1);
+		const on = (from: Cell, to: Cell) => ['2026-10', '2026-11', '2026-12'].map((m) => !!unitAt(ex(from, to).book!.units[0], m).exempt);
+		expect(on('2026-11', null)).toEqual([false, true, true]);
+		expect(on(null, '2026-11')).toEqual([true, true, false]);
+		expect(on('2026-11', '2026-11')).toEqual([false, true, false]);
+		expect(texts(ex(null, '2027-12'), 'warn')).toEqual([]);
 		expect(ex('2025-01', '2025-12').book!.units[0].exempt).toBeUndefined();
 		expect(book({ Освобождавания: [[null, null, 1, 'Всичко']] }).ok).toBe(false);
 	});
 	it('разписки: един номер за няколко имота, празните се номерират по дата', () => {
-		const r = book({ Плащания: [[{ date: '2026-12-01' }, null, null, 1, 10], [{ date: '2026-10-01' }, null, null, 2, 10, null, null, null, 5], [{ date: '2026-10-01' }, null, null, 3, 10, null, null, null, 5], [{ date: '2026-11-01' }, null, null, 2, 10]] });
+		const r = book({ Плащания: [[{ date: '2026-12-01' }, null, null, 1, 10], [{ date: '2026-10-01' }, null, null, 2, 10, null, null, null, null, 5], [{ date: '2026-10-01' }, null, null, 3, 10, null, null, null, null, 5], [{ date: '2026-11-01' }, null, null, 2, 10]] });
 		expect(r.book!.payments.map((p) => [p.date, p.receipt])).toEqual([['2026-10-01', 5], ['2026-10-01', 5], ['2026-11-01', 6], ['2026-12-01', 7]]);
-		expect(book({ Плащания: [[{ date: '2026-10-01' }, null, null, 1, 10, null, null, null, 5], [{ date: '2026-10-02' }, null, null, 2, 10, null, null, null, 5]] }).ok).toBe(false);
+		expect(book({ Плащания: [[{ date: '2026-10-01' }, null, null, 1, 10, null, null, null, null, 5], [{ date: '2026-10-02' }, null, null, 2, 10, null, null, null, null, 5]] }).ok).toBe(false);
 	});
 	it('предупреждава за два еднакви реда и за парола', () => {
 		const row: Cell[] = [{ date: '2026-10-01' }, null, null, 1, 10];
@@ -177,7 +186,7 @@ describe('проверки при импорт (RG-27…RG-31)', () => {
 	});
 	it('категории със скоби са различни; касиер без „Има касиер“ е грешка', () => {
 		expect(book({ Категории: [['Ремонт (покрив)', 'По равно'], ['Ремонт (фасада)', 'По равно']] }).ok).toBe(true);
-		expect(book({ Плащания: [[{ date: '2026-10-01' }, null, null, 1, 10, null, 'В брой', 'Касиер']] }).ok).toBe(false);
+		expect(book({ Плащания: [[{ date: '2026-10-01' }, null, null, 1, 10, null, null, 'В брой', 'Касиер']] }).ok).toBe(false);
 	});
 	it('чужда колона с данни е предупреждение, липсващ лист „Обекти“ — грешка', () => {
 		expect(texts(importBook([{ name: 'Обекти', rows: [['Имот №', 'Вход', 'Цвят'], ['1', 'А', 'син']] }], TODAY), 'warn').join()).toContain('Цвят');
@@ -198,6 +207,15 @@ describe('проверки при импорт (RG-27…RG-31)', () => {
 		expect([o[0] === o[2], o[2] === o[3], o[1]]).toEqual([true, true, undefined]);
 		expect(o[0]).toBeTruthy();
 		expect(book({ Обекти: [u(1, 'Апартамент', 9)] }).ok).toBe(false);
+	});
+	it('дата на разход, неплатена сметка и вноска за друга година (RG-40, RG-42)', () => {
+		const x = (...c: Cell[]) => book({ Разходи: [['2026-10', 'Други', 5, null, null, null, ...c]] });
+		expect(x('05.11.2026').book!.expenses[0].paidOn).toBe('2026-11-05');
+		expect(x(null, 'Още не е платена').book!.expenses[0].unpaid).toBe(true);
+		expect(x('05.11.2026', 'Неплатена').ok).toBe(false);
+		expect(x('скоро').ok).toBe(false);
+		const p = (y: Cell) => book({ Плащания: [[{ date: '2026-12-05' }, null, null, 1, 5, null, y]] }).book!.payments[0].forYear;
+		expect([p(2027), p(2026), p(null)]).toEqual([2027, undefined, undefined]);
 	});
 	it('етажи без категория, видове и бъдещи дати', () => {
 		const r = book({ Категории: [['Ток асансьор', 'По равно', 'Апартамент, Офис', null, '0, 1', '№ 2']] });

@@ -1,12 +1,13 @@
 <script lang="ts">
-	import { chargesForMonth, checks } from '#lib/core/ledger.ts';
+	import { chargesForMonth, checks, hasFund, unpaidExpenses } from '#lib/core/ledger.ts';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
 	import { addMonths, lastDayOf, monthLabel, monthOf } from '#lib/core/months.ts';
 	import { holderOrFirst, holdersOf, isClosed, newId } from '#lib/core/ops.ts';
+	import { CATEGORY_RULE, categoryAt, changeCategory, diff, firstOpenMonth } from '#lib/core/timeline.ts';
 	import type { Category, Expense, Scope } from '#lib/core/types.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import CategoryForm from '#lib/ui/CategoryForm.svelte';
-	import { floorsText, KIND, kindsIn, METHOD, todayIso } from '#lib/ui/labels.ts';
+	import { dateBg, floorsText, KIND, kindsIn, METHOD, todayIso } from '#lib/ui/labels.ts';
 
 	const book = $derived(store.book!);
 	let month = $state(monthOf(new Date()));
@@ -35,6 +36,10 @@
 	let neighbor = $state('');
 	let holder = $state('');
 	let doc = $state('');
+	/** Кога е платена (RG-40). Предлага днес, а за минал месец — последния му ден. */
+	let paidOn = $state('');
+	let unpaid = $state(false);
+	const suggested = $derived(monthOf(todayIso()) === month ? todayIso() : lastDayOf(month));
 	let err = $state('');
 	const holders = $derived(holdersOf(book.settings));
 	const holderName = (id?: string) => holders.find((h) => h.id === holderOrFirst(book.settings, id))?.name ?? '';
@@ -43,6 +48,7 @@
 		const p = x.paid;
 		if (p.from === 'unit') return `Съсед от имот ${unitNo(p.unitId)} (в негова полза)`;
 		const who = holders.length > 1 ? `, ${holderName(p.holder)}` : '';
+		if (x.unpaid) return p.from === 'cash' && p.refundTo ? `Съсед от имот ${unitNo(p.refundTo)}, още не са му върнати` : 'Още не е платена';
 		if (p.from === 'fund') return `Фонд „Ремонт“${who}`;
 		return p.refundTo ? `Каса — върнати на съсед от имот ${unitNo(p.refundTo)}${who}` : `Каса${who}`;
 	}
@@ -68,14 +74,38 @@
 			return (err = (x as Error).message);
 		}
 		if (paidFrom === 'neighbor' && !neighbor) return (err = 'Изберете кой съсед е платил.');
-		const h = holders.length > 1 ? holder || holders[0].id : undefined;
+		const h = holders.length > 1 && !unpaid ? holder || holders[0].id : undefined;
 		const paid: Expense['paid'] = paidFrom === 'fund' ? { from: 'fund', holder: h } : { from: 'cash', holder: h, refundTo: paidFrom === 'neighbor' ? neighbor : undefined };
-		const r: Expense = { id: newId('x'), month, categoryId, amount: cents, scope: scopes.find((s) => s.key === scopeKey)!.scope, period: period.trim() || undefined, note: note.trim() || undefined, doc: doc.trim() || undefined, paid };
+		const r: Expense = { id: newId('x'), month, categoryId, amount: cents, scope: scopes.find((s) => s.key === scopeKey)!.scope, period: period.trim() || undefined, note: note.trim() || undefined, doc: doc.trim() || undefined, ...(unpaid ? { unpaid: true } : { paidOn: paidOn || suggested }), paid };
 		const res = await store.run([{ op: { t: 'put', c: 'expenses', r }, text: `Сметка ${monthLabel(month)}: ${catName.get(categoryId)} ${formatEur(cents)} — ${paidText(r)}${r.doc ? `, бележка № ${r.doc}` : ''}` }]);
 		if (res) return (err = res);
-		msg = paidFrom === 'neighbor' ? `Добавено. Върнете ${formatEur(cents)} на съседа от имот ${unitNo(neighbor)} от касата.` : `Добавено: ${catName.get(categoryId)} ${formatEur(cents)}`;
-		amount = period = note = doc = '';
+		msg = unpaid ? `Добавено в „Чака плащане“: ${catName.get(categoryId)} ${formatEur(cents)}` : paidFrom === 'neighbor' ? `Добавено. Върнете ${formatEur(cents)} на съседа от имот ${unitNo(neighbor)} от касата.` : `Добавено: ${catName.get(categoryId)} ${formatEur(cents)}`;
+		amount = period = note = doc = paidOn = '';
+		unpaid = false;
 		neighbor = '';
+	}
+
+	// Чака плащане (RG-40)
+	const waiting = $derived(unpaidExpenses(book));
+	let paying = $state<Expense | null>(null);
+	let payOn = $state(todayIso());
+	let payHolder = $state('');
+	async function pay(e: SubmitEvent) {
+		e.preventDefault();
+		if (!paying) return;
+		err = msg = '';
+		const x = $state.snapshot(paying) as Expense;
+		const paid = holders.length > 1 ? { ...x.paid, holder: payHolder || holders[0].id } : x.paid;
+		const r: Expense = { ...x, unpaid: undefined, paidOn: payOn, paid };
+		const res = await store.run([{ op: { t: 'put', c: 'expenses', r }, text: `Платена на ${dateBg(payOn)}: ${catName.get(x.categoryId)} ${monthLabel(x.month)}, ${formatEur(x.amount)} — ${paidText(r)}` }]);
+		if (res) return (err = res);
+		msg = `Платена: ${catName.get(x.categoryId)} ${formatEur(x.amount)}`;
+		paying = null;
+	}
+	async function unpay(x: Expense) {
+		const res = await store.run([{ op: { t: 'put', c: 'expenses', r: { ...($state.snapshot(x) as Expense), paidOn: undefined, unpaid: true } }, text: `Не е платена: ${catName.get(x.categoryId)} ${monthLabel(x.month)}, ${formatEur(x.amount)}` }]);
+		if (res) err = res;
+		else msg = 'Сметката е върната в „Чака плащане“.';
 	}
 
 	async function remove(x: Expense) {
@@ -103,6 +133,9 @@
 
 	// Категории
 	let catOpen = $state(false);
+	/** Правилата се виждат и променят от избрания месец (RG-39). */
+	const ruleFrom = $derived(month > firstOpenMonth(book) ? month : firstOpenMonth(book));
+	const rules = $derived(book.categories.map((c) => categoryAt(c, ruleFrom)));
 	let editing = $state<Category | null>(null);
 	const who = (c: Category) =>
 		[
@@ -113,8 +146,16 @@
 			.join('; ');
 	async function saveCategory(c: Category) {
 		err = msg = '';
-		const isNew = !book.categories.some((x) => x.id === c.id);
-		const res = await store.run([{ op: { t: 'put', c: 'categories', r: c }, text: `${isNew ? 'Нова категория' : 'Категория'} „${c.name}“: ${METHOD[c.method].toLowerCase()}, ${who(c)}${c.decision ? `, решение ${c.decision}` : ''}` }]);
+		const old = book.categories.find((x) => x.id === c.id);
+		let r = c;
+		let since = '';
+		if (old) {
+			const cur = $state.snapshot(old) as Category;
+			const rule = diff(categoryAt(cur, ruleFrom), c, CATEGORY_RULE);
+			r = changeCategory({ ...cur, name: c.name }, rule, ruleFrom, book.settings.startMonth);
+			if (Object.keys(rule).length && ruleFrom > book.settings.startMonth) since = `, от ${monthLabel(ruleFrom)}`;
+		}
+		const res = await store.run([{ op: { t: 'put', c: 'categories', r }, text: `${old ? 'Категория' : 'Нова категория'} „${c.name}“: ${METHOD[c.method].toLowerCase()}, ${who(c)}${c.decision ? `, решение ${c.decision}` : ''}${since}` }]);
 		if (res) err = res;
 		else editing = null;
 	}
@@ -139,6 +180,30 @@
 
 	{#if err}<p class="notice err">{err}</p>{:else if msg}<p class="notice">{msg}</p>{/if}
 
+	{#if waiting.length}
+		<section class="card stack">
+			<div class="spread"><h2>Чака плащане ({waiting.length})</h2><strong class="num">{formatEur(waiting.reduce((t, x) => t + x.amount, 0))}</strong></div>
+			<ul class="plain">
+				{#each waiting as x (x.id)}
+					<li>
+						<div class="spread">
+							<span>{catName.get(x.categoryId)}, {monthLabel(x.month)}{x.paid.from === 'cash' && x.paid.refundTo ? ` — да се върнат на съсед от имот ${unitNo(x.paid.refundTo)}` : ''}</span>
+							<span class="row"><strong class="num">{formatEur(x.amount)}</strong>{#if paying?.id !== x.id}<button class="btn small" onclick={() => ((paying = x), (payOn = todayIso()), (payHolder = ''))}>Платена</button>{/if}</span>
+						</div>
+						{#if paying?.id === x.id}
+							<form class="row" onsubmit={pay}>
+								<label class="field">Платена на<input type="date" bind:value={payOn} max={todayIso()} required /></label>
+								{#if holders.length > 1}<label class="field">Платил<select bind:value={() => payHolder || holders[0].id, (v) => (payHolder = v)}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>{/if}
+								<button class="btn small primary end">Запиши</button><button type="button" class="btn small end" onclick={() => (paying = null)}>Отказ</button>
+							</form>
+						{/if}
+					</li>
+				{/each}
+			</ul>
+			<p class="muted small">Вече са разделени по имотите, но парите за тях още са в касата.</p>
+		</section>
+	{/if}
+
 	<section class="card stack">
 		<div class="spread">
 			<h2>{monthLabel(month)}</h2>
@@ -154,10 +219,10 @@
 								<td>{catName.get(x.categoryId)}</td>
 								<td>{x.period ?? ''}</td>
 								<td>{scopes.length > 1 ? scopeLabel(x.scope) : ''}</td>
-								<td>{paidText(x)}</td>
+								<td>{#if x.unpaid}<span class="badge owes">{paidText(x)}</span>{:else}{paidText(x)}{#if x.paidOn}<br /><small class="muted">{dateBg(x.paidOn)}</small>{/if}{/if}</td>
 								<td class="muted">{[x.doc ? `№ ${x.doc}` : '', x.note ?? ''].filter(Boolean).join(' · ')}</td>
 								<td class="r">{formatEur(x.amount)}</td>
-								<td>{#if !closed}<button class="btn small" onclick={() => remove(x)}>Изтрий</button>{/if}</td>
+								<td>{#if !closed}<button class="btn small" onclick={() => remove(x)}>Изтрий</button>{:else if x.paidOn && !isClosed(book, monthOf(x.paidOn))}<button class="btn small" onclick={() => unpay(x)}>Не е платена</button>{/if}</td>
 							</tr>
 						{/each}
 					</tbody>
@@ -180,7 +245,7 @@
 					<label class="field">Кой плати?
 						<select bind:value={paidFrom}>
 							<option value="cash">Касата</option>
-							{#if book.settings.fund.method !== 'off'}<option value="fund">Фонд „Ремонт“</option>{/if}
+							{#if hasFund(book)}<option value="fund">Фонд „Ремонт“</option>{/if}
 							<option value="neighbor">Съсед със свои пари</option>
 						</select>
 					</label>
@@ -189,10 +254,13 @@
 							<select bind:value={neighbor} required><option value="" disabled>Изберете</option>{#each book.units as u (u.id)}<option value={u.id}>{u.number}{u.contact?.name ? `, ${u.contact.name}` : ''}</option>{/each}</select>
 						</label>
 					{/if}
-					{#if holders.length > 1}<label class="field">{paidFrom === 'neighbor' ? 'Върнал му ги' : 'Платил'}<select bind:value={() => holder || holders[0].id, (v) => (holder = v)}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>{/if}
+					{#if holders.length > 1 && !unpaid}<label class="field">{paidFrom === 'neighbor' ? 'Върнал му ги' : 'Платил'}<select bind:value={() => holder || holders[0].id, (v) => (holder = v)}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>{/if}
+					{#if !unpaid}<label class="field">Платена на<input type="date" bind:value={() => paidOn || suggested, (v) => (paidOn = v)} max={todayIso()} /></label>{/if}
 					<label class="field">№ на касовата бележка или фактурата<input bind:value={doc} placeholder="0042" /></label>
 					<label class="field">Бележка<input bind:value={note} /></label>
 				</div>
+				<label class="check"><input type="checkbox" bind:checked={unpaid} /> {paidFrom === 'neighbor' ? 'Още не са му върнати' : 'Още не е платена'}</label>
+				{#if unpaid}<p class="muted small">Сумата се дели между имотите за {monthLabel(month)}, но касата не намалява, докато не я отбележите като платена.</p>{/if}
 				{#if paidFrom === 'neighbor'}<p class="muted small">Съседът дава касовата бележка, касата му връща парите. Разходът се дели между всички като обикновена сметка.</p>{/if}
 				<div><button class="btn primary">Добави сметката</button></div>
 			</form>
@@ -220,15 +288,15 @@
 	<section class="card stack">
 		<button class="btn small fit" onclick={() => (catOpen = !catOpen)}>{catOpen ? 'Скрий' : 'Покажи'} категориите и правилата</button>
 		{#if catOpen}
-			<p class="muted small">Промяна в правилото важи за всички неприключени месеци.</p>
+			<p class="muted small">Правилата за {monthLabel(ruleFrom)}. Промяната важи от {monthLabel(ruleFrom)} нататък, а по-старите месеци остават както са били. За друг месец сменете месеца горе.</p>
 			<div class="tbl-wrap">
 				<table class="tbl">
 					<thead><tr><th>Категория</th><th>Как се дели</th><th>Кой плаща</th><th>Решение</th><th></th></tr></thead>
 					<tbody>
-						{#each book.categories as c (c.id)}
+						{#each rules as c (c.id)}
 							<tr>
 								<td>{c.name}</td>
-								<td>{METHOD[c.method]}</td>
+								<td>{METHOD[c.method]}{#if c.past?.length}<br /><small class="muted">сменяно от {c.past.map((x) => monthLabel(x.before)).join(', ')}</small>{/if}</td>
 								<td class="muted">{who(c)}</td>
 								<td class="muted">{c.decision ?? ''}</td>
 								<td><button class="btn small" onclick={() => (editing = c)}>Промени</button></td>
@@ -238,7 +306,7 @@
 				</table>
 			</div>
 			{#if editing}
-				{#key editing.id}
+				{#key editing.id + ruleFrom}
 					<CategoryForm category={editing} units={book.units} {kinds} onsave={saveCategory} oncancel={() => (editing = null)} ondelete={catName.has(editing.id) ? () => editing && delCategory(editing) : undefined} />
 				{/key}
 			{:else}
@@ -263,6 +331,18 @@
 	}
 	.fit {
 		justify-self: start;
+	}
+	.plain {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+	}
+	.plain li {
+		padding: 8px 0;
+		border-top: 1px solid var(--line);
+	}
+	.end {
+		align-self: end;
 	}
 	ul.notice {
 		margin: 0;

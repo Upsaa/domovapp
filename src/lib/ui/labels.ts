@@ -1,4 +1,7 @@
-import type { FundMethod, Method, Occupancy, UnitKind } from '../core/types.ts';
+import { formatEur } from '../core/money.ts';
+import { monthLabel } from '../core/months.ts';
+import { fundAt, unitAt, type UnitState } from '../core/timeline.ts';
+import type { Category, FundMethod, FundSettings, Method, Occupancy, Settings, Unit, UnitKind } from '../core/types.ts';
 import type { Status } from '../core/ledger.ts';
 
 export const KIND: Record<UnitKind, string> = {
@@ -67,3 +70,30 @@ export function parseFloors(text: string): number[] | null {
 
 /** Видовете имоти, които ги има, в обичайния ред. */
 export const kindsIn = (units: Array<{ kind: UnitKind }>) => (Object.keys(KIND) as UnitKind[]).filter((k) => units.some((u) => u.kind === k));
+
+/** Какво се е променило между две състояния на имота, с думи. */
+export function stateChanges(was: UnitState, now: UnitState, categories: Category[] = []): string[] {
+	const out: string[] = [];
+	if (was.residents !== now.residents) out.push(`живущи ${was.residents} → ${now.residents}`);
+	if (was.kidsUnder6 !== now.kidsUnder6) out.push(`деца под 6 г. ${was.kidsUnder6} → ${now.kidsUnder6}`);
+	if (was.pets !== now.pets) out.push(`животни ${was.pets} → ${now.pets}`);
+	if (was.occupancy !== now.occupancy) out.push(OCCUPANCY[now.occupancy].toLowerCase());
+	if (was.participates !== now.participates) out.push(now.participates ? 'участва в разходите' : 'не участва в разходите');
+	if (JSON.stringify(was.exempt) !== JSON.stringify(now.exempt)) out.push(now.exempt ? `освободен: ${now.exempt.reason}` : 'вече не е освободен');
+	const a = was.excludedFrom ?? [];
+	const b = now.excludedFrom ?? [];
+	const name = (id: string) => categories.find((c) => c.id === id)?.name ?? '';
+	const names = (ids: string[]) => ids.map(name).filter(Boolean).join(', ');
+	const off = names(b.filter((x) => !a.includes(x)));
+	const on = names(a.filter((x) => !b.includes(x)));
+	if (off) out.push(`не участва в: ${off}`);
+	if (on) out.push(`вече участва в: ${on}`);
+	return out;
+}
+
+/** Промените на имота по месеци (RG-39), най-новите първи. */
+export const unitHistory = (u: Unit, categories: Category[]) =>
+	(u.past ?? []).map((p) => ({ month: p.before, text: stateChanges(p.was, unitAt(u, p.before), categories).join('; ') })).reverse();
+
+export const fundText = (f: Pick<FundSettings, 'method' | 'amount'>) => (f.method === 'fixed' ? `${formatEur(f.amount)} на имот на месец` : f.method === 'idealParts' ? `${formatEur(f.amount)} на месец по идеални части` : FUND[f.method]);
+export const fundHistory = (s: Settings) => (s.fund.past ?? []).map((p) => `преди ${monthLabel(p.before)}: ${fundText(p.was)}, после: ${fundText(fundAt(s, p.before))}`);

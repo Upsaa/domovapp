@@ -4,24 +4,29 @@
 	import { onMount } from 'svelte';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
 	import { holdersOf, newId } from '#lib/core/ops.ts';
-	import { wages } from '#lib/core/ledger.ts';
-	import type { FundMethod, Holder, UnitKind } from '#lib/core/types.ts';
+	import { monthLabel, monthOf } from '#lib/core/months.ts';
+	import { hasFund, wages } from '#lib/core/ledger.ts';
+	import { changeFund, defaultFrom, diff, firstOpenMonth, FUND_RULE, fundAt } from '#lib/core/timeline.ts';
+	import type { FundMethod, FundSettings, Holder, UnitKind } from '#lib/core/types.ts';
 	import { downloadBackup } from '#lib/store/backup.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import { clearCurrentId, deleteBook, isPersisted, requestPersist } from '#lib/store/db.ts';
 	import KindPicker from '#lib/ui/KindPicker.svelte';
 	import Structure from '#lib/ui/Structure.svelte';
-	import { COLLECT, dateBg, eurInput, FUND, kindsIn, MONTH_NAMES } from '#lib/ui/labels.ts';
+	import { COLLECT, dateBg, eurInput, FUND, fundHistory, kindsIn, MONTH_NAMES } from '#lib/ui/labels.ts';
 
 	const book = $derived(store.book!);
 	let name = $state(store.book!.settings.name);
 	let address = $state(store.book!.settings.address ?? '');
 	let openingCash = $state((store.book!.settings.openingCash / 100).toLocaleString('bg-BG', { minimumFractionDigits: 2 }));
-	let fundMethod = $state<FundMethod>(store.book!.settings.fund.method);
-	let fundAmount = $state(store.book!.settings.fund.amount ? (store.book!.settings.fund.amount / 100).toLocaleString('bg-BG', { minimumFractionDigits: 2 }) : '');
+	// Правилото на фонда важи от месец (RG-39).
+	let from = $state(defaultFrom(store.book!, monthOf(new Date())));
+	let fund0 = fundAt(store.book!.settings, defaultFrom(store.book!, monthOf(new Date())));
+	let fundMethod = $state<FundMethod>(fund0.method);
+	let fundAmount = $state(eurInput(fund0.amount));
 	let collect = $state(store.book!.settings.fund.collect ?? 'included');
 	let fundOpening = $state(eurInput(store.book!.settings.fund.opening ?? 0));
-	let fundKinds = $state<UnitKind[] | undefined>(store.book!.settings.fund.onlyKinds);
+	let fundKinds = $state<UnitKind[] | undefined>(fund0.onlyKinds);
 	let annualKinds = $state<UnitKind[] | undefined>(store.book!.settings.annual?.onlyKinds);
 	const kinds = $derived(kindsIn(book.units));
 	const locked = $derived(book.closures.length > 0);
@@ -74,18 +79,24 @@
 		try {
 			cash = parseEur(openingCash.replace('−', '-') || '0');
 			amount = fundMethod === 'fixed' || fundMethod === 'idealParts' ? parseEur(fundAmount) : 0;
-			opening = fundMethod === 'off' ? 0 : parseEur(fundOpening || '0');
+			opening = fundMethod === 'off' && !hasFund(book) ? 0 : parseEur(fundOpening || '0');
 		} catch (x) {
 			return (err = (x as Error).message);
 		}
+		const rule = { method: fundMethod, amount, onlyKinds: $state.snapshot(fundKinds) };
+		const month = from > firstOpenMonth(book) ? from : firstOpenMonth(book);
+		const changed = diff(fund0, { ...fund0, ...rule }, FUND_RULE);
+		const fund: FundSettings = { ...changeFund($state.snapshot(book.settings.fund) as FundSettings, changed, month, book.settings.startMonth), collect, opening: opening || undefined };
+		const since = Object.keys(changed).length && month > book.settings.startMonth ? `, от ${monthLabel(month)}` : '';
 		const res = await store.run([
 			{
-				op: { t: 'settings', settings: { name: name.trim() || book.settings.name, address: address.trim() || undefined, openingCash: cash, fund: { method: fundMethod, amount, collect, opening: opening || undefined, onlyKinds: $state.snapshot(fundKinds) } } },
-				text: `Настройки: ${FUND[fundMethod]}${fundMethod === 'off' ? '' : collect === 'separate' ? ', отделно' : ', включен'}${amount ? ` ${formatEur(amount)}` : ''}, каса при старта ${formatEur(cash)}`
+				op: { t: 'settings', settings: { name: name.trim() || book.settings.name, address: address.trim() || undefined, openingCash: cash, fund } },
+				text: `Настройки: ${FUND[fundMethod]}${fundMethod === 'off' ? '' : collect === 'separate' ? ', отделно' : ', включен'}${amount ? ` ${formatEur(amount)}` : ''}${since}, каса при старта ${formatEur(cash)}`
 			}
 		]);
-		if (res) err = res;
-		else msg = 'Настройките са запазени. Промяната важи за неприключените месеци.';
+		if (res) return (err = res);
+		fund0 = fundAt(book.settings, month);
+		msg = `Настройките са запазени${since && ` и важат${since.slice(1)}`}.`;
 	}
 
 	async function saveWage(e: SubmitEvent) {
@@ -129,10 +140,11 @@
 
 	<section class="card stack">
 		<h2>Архив</h2>
-		<p class="muted">Данните са само в този браузър. Архивът е файл с цялата история. От него всичко се възстановява на това или друго устройство (начален екран, „Отвори архив“).</p>
+		<p class="muted">Данните са само в този браузър. Архивът е файл с цялата история. От него всичко се възстановява на това или друго устройство (начален екран, „Отвори архив“). Ако го давате на друг човек, ползвайте архива без имена и телефони.</p>
 		<p class="small">Последен архив: {store.rec?.lastBackup ? dateBg(store.rec.lastBackup) : 'няма'}</p>
 		<div class="row">
 			<button class="btn primary" onclick={backup}>Изтегли архив</button>
+			<button class="btn" onclick={() => store.rec && downloadBackup(store.rec, false)}>Архив без имена и телефони</button>
 			<button class="btn" onclick={persist} disabled={persisted}>{persisted ? 'Постоянното хранилище е включено' : 'Помоли браузъра да пази данните'}</button>
 		</div>
 	</section>
@@ -152,6 +164,8 @@
 		{#if fundMethod === 'fixed' || fundMethod === 'idealParts'}
 			<label class="field narrow">{fundMethod === 'fixed' ? 'Сума на имот на месец (€)' : 'Обща сума на месец (€)'}<input inputmode="decimal" bind:value={fundAmount} /></label>
 		{/if}
+		{#if from !== book.settings.startMonth || book.settings.startMonth < monthOf(new Date())}<label class="field narrow">Начинът и сумата важат от<input type="month" bind:value={from} min={firstOpenMonth(book)} /></label>{/if}
+		{#if book.settings.fund.past?.length}<ul class="small muted">{#each fundHistory(book.settings) as h (h)}<li>{h}</li>{/each}</ul>{/if}
 		{#if fundMethod !== 'off'}
 			{#each Object.entries(COLLECT) as [id, label] (id)}
 				<label class="check"><input type="radio" name="collect" value={id} bind:group={collect} /> {label}</label>

@@ -3,11 +3,14 @@
  * с целия си дневник на операциите. Нищо не напуска устройството.
  */
 import type { Entry } from '../core/ops.ts';
+import type { People } from './people.ts';
 
 export interface StoredBook {
 	id: string;
 	name: string;
 	entries: Entry[];
+	/** Имена и телефони — отделно от историята, за да се трият наистина (RG-41). */
+	people?: People;
 	updatedAt: string;
 	/** Кога е изтеглен последният архив. */
 	lastBackup?: string;

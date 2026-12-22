@@ -64,6 +64,9 @@ button {
 	display: grid;
 	gap: 16px;
 }
+.stack > p {
+	margin: 0;
+}
 .row {
 	display: flex;
 	flex-wrap: wrap;
@@ -76,6 +79,9 @@ button {
 	align-items: center;
 	justify-content: space-between;
 	gap: 10px;
+}
+a {
+	color: var(--primary);
 }
 h1.title {
 	margin: 0;

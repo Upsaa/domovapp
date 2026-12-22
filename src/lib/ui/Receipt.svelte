@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fundIsSeparate } from '../core/ledger.ts';
 	import { formatEur } from '../core/money.ts';
 	import { holderOrFirst, holdersOf } from '../core/ops.ts';
 	import type { Book, Payment } from '../core/types.ts';
@@ -18,7 +19,7 @@
 	let node = $state<HTMLElement>();
 	const first = $derived(lines[0]);
 	const total = $derived(lines.reduce((t, p) => t + p.amount, 0));
-	const separate = $derived(book.settings.fund.collect === 'separate');
+	const separate = $derived(fundIsSeparate(book));
 	const cashier = $derived(holdersOf(book.settings).find((h) => h.id === holderOrFirst(book.settings, first.holder))?.name ?? '');
 	const unit = (id: string) => book.units.find((u) => u.id === id);
 	function label(id: string) {
@@ -47,6 +48,7 @@
 				<tr class="sum"><td>Общо</td><td class="r">{formatEur(total)}</td></tr>
 			</tbody>
 		</table>
+		{#if first.forYear}<p>Годишна вноска за {first.forYear} г.</p>{/if}
 		{#if first.note}<p>За: {first.note}</p>{/if}
 		{#if after}<p class="after">{after}</p>{/if}
 		<p class="sign">Получил: {cashier} <span></span></p>

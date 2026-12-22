@@ -3,6 +3,7 @@ import { summarize } from '../core/ledger.ts';
 import { todayIso } from '../core/months.ts';
 import { apply, check, replay, type Entry, type Op } from '../core/ops.ts';
 import type { Book } from '../core/types.ts';
+import { attach, detach, extract } from './people.ts';
 import { ConflictError, getBook, requestPersist, saveBook, setCurrentId, type StoredBook } from './db.ts';
 
 class BookStore {
@@ -11,12 +12,15 @@ class BookStore {
 	/** Докато записва, екранът не приема нови натискания (двоен клик). */
 	saving = $state(false);
 
-	book = $derived<Book | null>(this.rec ? replay(this.rec.entries) : null);
+	book = $derived<Book | null>(this.rec ? attach(replay(this.rec.entries), this.rec.people) : null);
 	sum = $derived(this.book ? summarize(this.book) : null);
 
 	async load(id: string | null): Promise<boolean> {
 		this.loading = true;
-		this.rec = id ? ((await getBook(id)) ?? null) : null;
+		let rec = id ? ((await getBook(id)) ?? null) : null;
+		// Книги отпреди формат 4: контактите се изнасят от историята.
+		if (rec && !rec.people) rec = await saveBook({ ...rec, ...extract(rec.entries) }, rec.rev ?? 0).catch(() => rec);
+		this.rec = rec;
 		this.loading = false;
 		if (this.rec) setCurrentId(this.rec.id);
 		return !!this.rec;
@@ -53,18 +57,19 @@ class BookStore {
 	async run(items: Array<{ op: Op; text: string }>): Promise<string | null> {
 		if (!this.rec) return 'Няма отворена етажна собственост.';
 		if (this.saving) return 'Изчакайте, предишният запис още не е готов.';
-		let book = this.book;
+		let book = replay(this.rec.entries);
+		const { items: clean, people } = detach(items, this.rec.people);
 		const at = new Date().toISOString();
 		const added: Entry[] = [];
 		let n = this.rec.entries.length;
-		for (const { op, text } of items) {
+		for (const { op, text } of clean) {
 			const err = check(book, op, todayIso());
 			if (err) return err;
 			book = apply(book, op);
 			added.push({ n: ++n, at, text, op });
 		}
 		const name = book?.settings.name ?? this.rec.name;
-		return this.save({ ...this.rec, name, entries: [...this.rec.entries, ...added], updatedAt: at });
+		return this.save({ ...this.rec, name, entries: [...this.rec.entries, ...added], people, updatedAt: at });
 	}
 
 	async markBackup() {
@@ -85,7 +90,7 @@ class BookStore {
 export const store = new BookStore();
 
 export async function createBook(id: string, name: string, entries: Entry[]): Promise<void> {
-	const rec: StoredBook = { id, name, entries, updatedAt: new Date().toISOString() };
+	const rec: StoredBook = { id, name, ...extract(entries), updatedAt: new Date().toISOString() };
 	await saveBook(rec);
 	setCurrentId(id);
 	requestPersist();

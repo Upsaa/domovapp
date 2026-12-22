@@ -2,18 +2,21 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { formatEur } from '#lib/core/money.ts';
-	import { monthOf } from '#lib/core/months.ts';
+	import { monthLabel, monthOf } from '#lib/core/months.ts';
 	import { holderOrFirst, holdersOf, isClosed, newId, type Op } from '#lib/core/ops.ts';
+	import { unitAt } from '#lib/core/timeline.ts';
 	import type { OwnerChange, Unit } from '#lib/core/types.ts';
 	import { store } from '#lib/store/book.svelte.ts';
 	import AccountPanel from '#lib/ui/AccountPanel.svelte';
 	import OwnerPanel from '#lib/ui/OwnerPanel.svelte';
-	import { dateBg, KIND, OCCUPANCY, todayIso } from '#lib/ui/labels.ts';
+	import { dateBg, KIND, OCCUPANCY, todayIso, unitHistory } from '#lib/ui/labels.ts';
 
 	const book = $derived(store.book!);
 	const s = $derived(store.sum!);
 	const id = $derived(page.url.searchParams.get('id') ?? '');
 	const unit = $derived(book.units.find((u) => u.id === id));
+	const now = $derived(unit && unitAt(unit, monthOf(new Date())));
+	const history = $derived(unit ? unitHistory(unit, book.categories) : []);
 	const entrance = $derived(unit ? book.entrances.find((e) => e.id === unit.entranceId) : undefined);
 	const holders = $derived(holdersOf(book.settings));
 	const holderName = (hid?: string) => holders.find((h) => h.id === holderOrFirst(book.settings, hid))?.name ?? '';
@@ -65,10 +68,10 @@
 			}
 		];
 		const contact = newName.trim() || newPhone.trim() ? { name: newName.trim() || undefined, phone: newPhone.trim() || undefined } : undefined;
-		if (contact || unit.owner) {
-			// Продаденият имот вече не е към другите имоти на стария собственик.
-			const next: Unit = { ...$state.snapshot(unit), owner: undefined, contact: contact ?? unit.contact };
-			items.push({ op: { t: 'put', c: 'units', r: next }, text: `Имот ${unit.number}: ${[contact && 'нов контакт', unit.owner && 'отделен от другите имоти на стария собственик'].filter(Boolean).join(', ')}` });
+		if (contact || unit.owner || unit.contact) {
+			// Продаденият имот вече не е към другите имоти на стария собственик, а старият контакт се маха.
+			const next: Unit = { ...$state.snapshot(unit), owner: undefined, contact };
+			items.push({ op: { t: 'put', c: 'units', r: next }, text: `Имот ${unit.number}: ${[contact ? 'нов контакт' : unit.contact && 'махнат е старият контакт', unit.owner && 'отделен от другите имоти на стария собственик'].filter(Boolean).join(', ')}` });
 		}
 		const res = await store.run(items);
 		if (res) return (err = res);
@@ -96,6 +99,12 @@
 		if (res) err = res;
 	}
 
+	/** Името на бившия собственик е лично данно: може да се махне по всяко време (RG-41). */
+	async function forget(o: OwnerChange) {
+		if (!confirm('Името на бившия собственик ще се изтрие и няма да може да се върне. Сумите остават.')) return;
+		err = (await store.run([{ op: { t: 'put', c: 'ownerChanges', r: { ...$state.snapshot(o), formerName: undefined } }, text: `Изтрито е името на бившия собственик на имот ${unit?.number}` }])) ?? '';
+	}
+
 	async function removeChange(o: OwnerChange) {
 		if (!unit) return;
 		const reason = prompt('Защо изтривате тази смяна на собственика?');
@@ -117,10 +126,16 @@
 				<dt>Вид</dt><dd>{KIND[unit.kind]}, етаж {unit.floor}</dd>
 				{#if unit.areaM2}<dt>Площ</dt><dd>{unit.areaM2.toLocaleString('bg-BG')} м²</dd>{/if}
 				{#if unit.idealPart}<dt>Идеални части</dt><dd>{unit.idealPart.toLocaleString('bg-BG')} %</dd>{/if}
-				<dt>Статус</dt><dd>{OCCUPANCY[unit.occupancy]}</dd>
-				<dt>Живущи</dt><dd>{unit.residents}{unit.kidsUnder6 ? `, от тях ${unit.kidsUnder6} деца под 6 г.` : ''}{unit.pets ? `, животни: ${unit.pets}` : ''}</dd>
+				<dt>Статус</dt><dd>{OCCUPANCY[now!.occupancy]}</dd>
+				<dt>Живущи</dt><dd>{now!.residents}{now!.kidsUnder6 ? `, от тях ${now!.kidsUnder6} деца под 6 г.` : ''}{now!.pets ? `, животни: ${now!.pets}` : ''}</dd>
 				{#if unit.contact?.name}<dt>Контакт</dt><dd>{unit.contact.name} {unit.contact.phone ?? ''}</dd>{/if}
 			</dl>
+			{#if history.length}
+				<details>
+					<summary class="small">Промени по месеци ({history.length})</summary>
+					<ul class="small">{#each history as h (h.month)}<li>От {monthLabel(h.month)}: {h.text}</li>{/each}</ul>
+				</details>
+			{/if}
 			<div class="row">
 				<a class="btn primary" href="{resolve('/app/payments')}?unit={unit.id}">+ Плащане</a>
 				<a class="btn" href={resolve('/app/units')}>Към имотите</a>
@@ -146,7 +161,7 @@
 	<section class="card stack mt">
 		<div class="spread">
 			<h2>Смяна на собственика</h2>
-			{#if !saleOpen}<button class="btn small" onclick={() => (saleOpen = true)}>Имотът е продаден</button>{/if}
+			{#if !saleOpen}<button class="btn small" onclick={() => { saleOpen = true; formerName = unit.contact?.name ?? ''; }}>Имотът е продаден</button>{/if}
 		</div>
 		{#if err}<p class="notice err">{err}</p>{:else if msg}<p class="notice">{msg}</p>{/if}
 		{#if saleOpen}
@@ -181,6 +196,7 @@
 						</span>
 						<span class="row">
 							{#if o.mode === 'reset' && o.balance !== 0 && !o.settled}<button class="btn small" onclick={() => settle(o)}>Уредено</button>{/if}
+							{#if o.formerName && (o.settled || o.mode === 'keep' || o.balance === 0)}<button class="btn small" onclick={() => forget(o)}>Изтрий името</button>{/if}
 							{#if !o.settled && !isClosed(book, monthOf(o.date))}<button class="btn small" onclick={() => removeChange(o)}>Изтрий</button>{/if}
 						</span>
 					</li>

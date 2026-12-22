@@ -1,4 +1,5 @@
 import type { Cents } from './money.ts';
+import type { CategoryRule, FundRule, Past, UnitState } from './timeline.ts';
 
 /** Месец във вида "2026-12". */
 export type Month = string;
@@ -57,7 +58,9 @@ export interface Unit {
 	owner?: string;
 	/** Пренесено при старта: + платено напред, − дълг. */
 	opening: Cents;
-	/** Контакт по желание. Пази се само на устройството. */
+	/** Какво е важало преди всяка промяна „от месец“ (RG-39). */
+	past?: Array<Past<UnitState>>;
+	/** Контакт по желание. Пази се отделно от историята (RG-41) — виж store/people.ts. */
 	contact?: { name?: string; phone?: string; email?: string };
 }
 
@@ -75,6 +78,8 @@ export interface Category {
 	exceptFloors?: number[];
 	/** Решение на общото събрание, когато правилото се различава от закона. */
 	decision?: string;
+	/** Правилото преди всяка промяна „от месец“ (RG-39). */
+	past?: Array<Past<CategoryRule>>;
 }
 
 export type Scope =
@@ -105,6 +110,10 @@ export interface Expense {
 	note?: string;
 	/** № на касовата бележка или фактурата. */
 	doc?: string;
+	/** Кога е платена (RG-40). Без дата — в месеца, за който е. */
+	paidOn?: string;
+	/** Още не е платена: дели се по имотите, но парите са в касата (RG-40). */
+	unpaid?: boolean;
 	paid: PaidFrom;
 }
 
@@ -122,6 +131,8 @@ export interface Payment {
 	holder?: string;
 	/** Плащане само за фонд „Ремонт“, когато той се събира отделно (RG-35). */
 	forFund?: boolean;
+	/** За коя година е годишната вноска, ако не е тази на датата (RG-42). */
+	forYear?: number;
 	reversed?: { reason: string; at: string };
 }
 
@@ -186,6 +197,8 @@ export interface FundSettings {
 	opening?: Cents;
 	/** Само тези видове имоти плащат фонда. Празно — всички. */
 	onlyKinds?: UnitKind[];
+	/** Начинът и сумата преди всяка промяна „от месец“ (RG-39). */
+	past?: Array<Past<FundRule>>;
 }
 
 export interface Settings {

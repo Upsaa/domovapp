@@ -15,14 +15,14 @@ from playwright.sync_api import sync_playwright
 URL = 'http://localhost:4173'
 ROOT = Path(__file__).resolve().parent.parent
 SHOTS = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-EXAMPLE = next((ROOT / 'static/shablon').glob('domovapp-primer-*.xlsx'))
+EXAMPLE = ROOT / 'static/shablon/domovapp-primer-popalnen.xlsx'
 DB = """async () => {
   const d = await new Promise(r => { const q = indexedDB.open('domovapp'); q.onsuccess = () => r(q.result); });
   const all = await new Promise(r => { const q = d.transaction('books').objectStore('books').getAll(); q.onsuccess = () => r(q.result); });
   d.close();
   const b = all.find(x => x.id === localStorage.getItem('domovapp.current'));
   const pays = b.entries.filter(e => e.op.c === 'payments').map(e => e.op.r);
-  return { entries: b.entries.length, pays: pays.length, receipts: pays.map(p => p.receipt), last: b.entries.at(-1).text, settings: b.entries[0].op.settings, books: all.length };
+  return { raw: JSON.stringify(b.entries), people: b.people, entries: b.entries.length, pays: pays.length, receipts: pays.map(p => p.receipt), last: b.entries.at(-1).text, settings: b.entries[0].op.settings, books: all.length };
 }"""
 failed = []
 
@@ -51,6 +51,13 @@ with sync_playwright() as p:
 
     # Импорт на примера
     a.goto(URL + '/import')
+    shot(a, '0-vnasyane')
+    a.get_by_role('link', name='Excel шаблон на Domovapp').click()
+    a.wait_for_url('**/import/excel')
+    a.get_by_role('button', name='Отвори примера тук').click()
+    a.get_by_text('Данните могат да се внесат').wait_for()
+    ok('примерът се отваря направо', a.get_by_text('Това е примерът с измислени данни').count() == 1)
+    shot(a, '0-primer')
     a.locator('input[type=file]').set_input_files(EXAMPLE)
     a.get_by_role('button', name='Внеси 14 имота').click()
     a.wait_for_url('**/app')
@@ -74,7 +81,7 @@ with sync_playwright() as p:
     pay(a, 1, '11')
     pay(b, 2, '22')
     s = a.evaluate(DB)
-    ok('А1: два раздела — двете плащания са записани с различни номера', s['pays'] == 12 and len(set(s['receipts'][-2:])) == 2, s)
+    ok('А1: два раздела — двете плащания са записани с различни номера', s['pays'] == 13 and len(set(s['receipts'][-2:])) == 2, s)
     ok('А1: първият раздел вижда плащането от втория', a.get_by_text('22,00').count() > 0)
 
     # А1: сблъсък без известие между разделите
@@ -82,7 +89,7 @@ with sync_playwright() as p:
     b.evaluate("() => { BroadcastChannel.prototype.postMessage = () => {}; }")
     pay(a, 1, '12')
     pay(b, 2, '23')
-    ok('А1: при сблъсък нищо не се губи и се казва', a.evaluate(DB)['pays'] == 13 and b.get_by_text('променена в друг раздел').count() == 1, a.evaluate(DB))
+    ok('А1: при сблъсък нищо не се губи и се казва', a.evaluate(DB)['pays'] == 14 and b.get_by_text('променена в друг раздел').count() == 1, a.evaluate(DB))
 
     # А2: двоен клик
     n = b.evaluate(DB)['pays']
@@ -97,6 +104,75 @@ with sync_playwright() as p:
     pay(b, 4, '44')
     ok('А3: неуспешен запис се казва и не се показва като записан', b.get_by_text('Не е записано').count() == 1 and b.evaluate(DB)['pays'] == n and '44,00' not in b.locator('table').first.inner_text())
     b.close()
+
+    # RG-41: личните данни са извън историята
+    s = a.evaluate(DB)
+    ok('RG-41: в историята няма имена и телефони', 'Примеров' not in s['raw'] and '0000 000' not in s['raw'] and len(s['people']) == 14)
+
+    # RG-41: книга отпреди формат 4 и архив без имена
+    a.goto(URL + '/')
+    a.evaluate("""async () => {
+      const d = await new Promise(r => { const q = indexedDB.open('domovapp'); q.onsuccess = () => r(q.result); });
+      const s = d.transaction('books', 'readwrite').objectStore('books');
+      const b = await new Promise(r => { const q = s.get(localStorage.getItem('domovapp.current')); q.onsuccess = () => r(q.result); });
+      const old = structuredClone({ ...b, id: 'stara', name: 'Стара книга' });
+      for (const e of old.entries) if (e.op.t === 'put' && e.op.c === 'units') e.op.r.contact = old.people[e.op.r.id];
+      delete old.people;
+      await new Promise(r => { const q = s.put(old); q.onsuccess = r; });
+      d.close();
+      sessionStorage.setItem('e2e', localStorage.getItem('domovapp.current'));
+      localStorage.setItem('domovapp.current', 'stara');
+    }""")
+    a.goto(URL + '/app/units')
+    a.wait_for_timeout(500)
+    s = a.evaluate(DB)
+    ok('RG-41: стара книга се почиства сама, а имената остават видими', 'Примеров' not in s['raw'] and len(s['people']) == 14, len(s['people'] or {}))
+    a.goto(URL + '/app/settings')
+    a.wait_for_timeout(300)
+    with a.expect_download() as d:
+        a.get_by_role('button', name='Архив без имена и телефони').click()
+    text = Path(d.value.path()).read_text(encoding='utf-8')
+    ok('RG-41: архивът без имена няма лични данни', 'Примеров' not in text and '0000 000' not in text and d.value.suggested_filename.endswith('-bez-imena.json'), d.value.suggested_filename)
+    with a.expect_download() as d:
+        a.get_by_role('button', name='Изтегли архив').last.click()
+    ok('RG-41: пълният архив ги има', 'Иван Примеров' in Path(d.value.path()).read_text(encoding='utf-8'))
+    a.evaluate("() => { localStorage.setItem('domovapp.current', sessionStorage.getItem('e2e')); }")
+
+    # RG-39: промяна от месец
+    a.goto(URL + '/app/units')
+    a.wait_for_timeout(400)
+    a.get_by_label('Промените важат от').fill('2026-12')
+    a.get_by_label('Живущи 1', exact=True).first.fill('5')
+    a.get_by_label('Живущи 1', exact=True).first.press('Tab')
+    a.wait_for_timeout(300)
+    ok('RG-39: промяната носи месеца си', a.evaluate(DB)['last'] == 'Имот 1: живущи → 5, от декември 2026 г.', a.evaluate(DB)['last'])
+    a.get_by_label('Промените важат от').fill('2026-11')
+    a.wait_for_timeout(200)
+    ok('RG-39: по-ранният месец остава както е бил', a.get_by_label('Живущи 1', exact=True).first.input_value() == '2')
+    a.get_by_role('button', name='Още').nth(1).click()
+    a.get_by_label('Освободен от всички вноски').check()
+    a.get_by_label('Причина и основание').fill('Ремонт на имота')
+    a.get_by_label('До края на (по желание)').fill('2026-12')
+    a.get_by_text('Контакт (по желание)').click()
+    a.get_by_label('Име', exact=True).fill('')
+    a.get_by_label('Телефон', exact=True).fill('')
+    a.get_by_label('Имейл', exact=True).fill('')
+    shot(a, '3-imot-ot-mesec')
+    a.get_by_role('button', name='Запази').click()
+    a.wait_for_timeout(300)
+    s = a.evaluate(DB)
+    ok('RG-39: освобождаване от–до', s['last'] == 'Имот 2: освободен: Ремонт на имота до декември 2026 г., от ноември 2026 г.', s['last'])
+    ok('RG-41: изтритият контакт изчезва', len(s['people']) == 13 and 'Образцова' not in str(s))
+
+    # RG-40: неплатена сметка
+    a.goto(URL + '/app/expenses')
+    a.wait_for_timeout(400)
+    ok('RG-40: неплатената сметка чака', a.get_by_role('heading', name='Чака плащане (1)').count() == 1)
+    shot(a, '4-chaka-plashtane')
+    a.get_by_role('button', name='Платена', exact=True).click()
+    a.get_by_role('button', name='Запиши', exact=True).click()
+    a.wait_for_timeout(300)
+    ok('RG-40: отбелязва се като платена', a.get_by_role('heading', name='Чака плащане').count() == 0 and 'Платена на 5.01.2027' in a.evaluate(DB)['last'], a.evaluate(DB)['last'])
 
     # Общ собственик
     a.goto(URL + '/app/units')
@@ -186,8 +262,29 @@ with sync_playwright() as p:
     ctx.set_offline(False)
     ok('А11: няма заявки навън', not outside, outside)
 
+    # RG-43: от друго приложение
+    a.goto(URL + '/import/other')
+    a.locator('input[type=file]').set_input_files([
+        {'name': 'imoti.csv', 'mimeType': 'text/csv', 'buffer': 'Обект;Вход;Собственик;Обитатели;Общо дължимо\nАп. 1;А;Иван Примеров;2;12,50\nАп. 2;А;Мария Образцова;1;0\nГараж 1;А;Иван Примеров;0;3,00\nОбщо;;;3;15,50\n'.encode('cp1251')},
+        {'name': 'smetki.csv', 'mimeType': 'text/csv', 'buffer': 'Дата;Категория;Сума;Доставчик\n05.12.2026;Почистване;40,00;Примерна фирма\n'.encode()}])
+    a.get_by_label('Или поставете копирана таблица').fill('Имот\tНоември\tДекември\nАп. 1\t10\t10\nАп. 2\t\t7,50')
+    a.get_by_role('button', name='Добави поставената таблица').click()
+    kinds = [x.input_value() for x in a.locator('.t .spread select').all()]
+    ok('RG-43: познава таблиците, и Windows-1251', kinds == ['units', 'expenses', 'gridPay'], kinds)
+    a.locator('.t .spread select').nth(2).select_option('skip')
+    a.get_by_label('Име на етажната собственост').fill('Пренесен вход')
+    a.get_by_label('Пари в касата преди него (€)').fill('120')
+    a.get_by_role('button', name='Провери данните').click()
+    a.wait_for_timeout(200)
+    shot(a, '9-drugo-prilozhenie')
+    a.get_by_role('button', name='Внеси 3 имота').click()
+    a.wait_for_url('**/app')
+    a.wait_for_timeout(300)
+    s = a.evaluate(DB)
+    ok('RG-43: внасянето от чужди таблици създава книга', s['settings']['name'] == 'Пренесен вход' and s['settings']['startMonth'] == '2026-12' and len(s['people']) == 3, s)
+
     a.set_viewport_size({'width': 380, 'height': 800})
-    for r in ('/new', '/app', '/app/payments', '/app/settings', '/app/expenses'):
+    for r in ('/import', '/import/other', '/import/excel', '/app/units', '/new', '/app', '/app/payments', '/app/settings', '/app/expenses'):
         a.goto(URL + r)
         a.wait_for_timeout(300)
         w = a.evaluate('document.documentElement.scrollWidth')

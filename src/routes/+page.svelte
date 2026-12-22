@@ -42,7 +42,7 @@
 
 	async function restore() {
 		if (!pending) return;
-		await saveBook({ id: pending.id, name: pending.name, entries: pending.entries, updatedAt: new Date().toISOString(), lastBackup: pending.exportedAt, backupEntries: pending.entries.length });
+		await saveBook({ id: pending.id, name: pending.name, entries: pending.entries, people: pending.people, updatedAt: new Date().toISOString(), lastBackup: pending.exportedAt, backupEntries: pending.entries.length });
 		open(pending.id);
 	}
 </script>
@@ -58,7 +58,7 @@
 			</p>
 			<div class="row">
 				<a class="btn primary" href={resolve('/new')}>Нова етажна собственост</a>
-				<a class="btn" href={resolve('/import')}>Импорт от Excel</a>
+				<a class="btn" href={resolve('/import')}>Внеси данни</a>
 				<label class="btn">Отвори архив<input type="file" accept=".json,application/json" onchange={pick} hidden /></label>
 			</div>
 		</div>

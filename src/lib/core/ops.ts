@@ -42,9 +42,11 @@ export interface Entry {
 
 /**
  * 2: държатели на парите, предаване, смяна на собственика (v0.3).
- * 3: общ собственик, фонд отделно или включен, етажи без категория, отваряне на месец. Чете и старите.
+ * 3: общ собственик, фонд отделно или включен, етажи без категория, отваряне на месец.
+ * 4: промени „от месец“, дата на разхода и неплатени сметки, вноска „за година“,
+ *    контактите са извън историята. Чете и старите.
  */
-export const FORMAT_VERSION = 3;
+export const FORMAT_VERSION = 4;
 
 /** Ако не е избрано друго, парите са у домоуправителя. */
 export const DEFAULT_HOLDER: Holder = { id: 'main', name: 'Домоуправител' };
@@ -99,7 +101,8 @@ export function check(book: Book | null, op: Op, today?: string): string | null 
 		const existing = coll.find((x) => x.id === (op.t === 'put' ? op.r.id : op.id));
 		if (op.t === 'del' && !existing) return 'Записът не съществува.';
 		// Уреждането на стара смяна на собственика се проверява по датата на уреждането (в checkRecord).
-		const settling = op.t === 'put' && op.c === 'ownerChanges' && existing;
+		// Плащането на стара неплатена сметка — също: променя касата сега, а не дяловете тогава (RG-40).
+		const settling = op.t === 'put' && !!existing && (op.c === 'ownerChanges' || (op.c === 'expenses' && onlyPays(existing as unknown as Expense, op.r as Expense)));
 		for (const rec of settling ? [] : [existing, op.t === 'put' ? op.r : undefined]) {
 			const m = rec ? monthOfRecord(op.c, rec) : null;
 			if (m && isClosed(book, m)) return `Месецът ${m} е приключен и не може да се променя.`;
@@ -108,6 +111,8 @@ export function check(book: Book | null, op: Op, today?: string): string | null 
 		if (today && op.t === 'put') {
 			const r = op.r as { date?: string; month?: string };
 			if (op.c === 'expenses' && r.month && r.month > monthOf(today)) return `Месецът ${r.month} още не е започнал.`;
+			const on = (op.r as Expense).paidOn;
+			if (op.c === 'expenses' && on && on > today) return `Датата ${on.split('-').reverse().join('.')} е в бъдещето.`;
 			if (op.c !== 'expenses' && r.date && r.date > today) return `Датата ${r.date.split('-').reverse().join('.')} е в бъдещето.`;
 		}
 		if (op.t === 'del' && op.c === 'payments') return 'Плащане не се изтрива — сторнира се с причина.';
@@ -212,7 +217,17 @@ function checkRecord(book: Book, c: Coll, rec: object, existing: object | undefi
 		if (badHolder(p.holder)) return 'Няма такъв човек, у когото са парите.';
 	}
 	if (c === 'expenses') {
-		const paid = (rec as Expense).paid;
+		const x = rec as Expense;
+		const paid = x.paid;
+		if (x.unpaid && x.paidOn) return 'Сметката е или платена на дата, или още не е платена.';
+		const was = existing as Expense | undefined;
+		if (was && !was.unpaid && isClosed(book, was.paidOn ? monthOf(was.paidOn) : was.month)) return 'Месецът, в който е платена, е приключен.';
+		if (x.unpaid && paid.from === 'unit') return 'Сметка, платена от съсед, не може да е неплатена.';
+		if (x.paidOn) {
+			const m = monthOf(x.paidOn);
+			if (m < book.settings.startMonth) return `Платена е преди началото на воденето (${book.settings.startMonth}). Такъв разход вече е извън началната каса.`;
+			if (isClosed(book, m)) return `Месецът на плащането ${m} е приключен.`;
+		}
 		if (paid.from !== 'unit' && badHolder(paid.holder)) return 'Няма такъв човек, у когото са парите.';
 		if (paid.from === 'unit' && !hasUnit(paid.unitId)) return 'Няма такъв имот.';
 		if (paid.from === 'cash' && paid.refundTo && !hasUnit(paid.refundTo)) return 'Няма такъв имот.';
@@ -244,6 +259,13 @@ function checkRecord(book: Book, c: Coll, rec: object, existing: object | undefi
 		if (o.mode === 'reset' && o.balance === 0 && o.settled) return 'Няма какво да се урежда.';
 	}
 	return null;
+}
+
+/** Разликата е само в това дали, кога и от кого е платена сметката. */
+function onlyPays(before: Expense, after: Expense): boolean {
+	if (!!before.unpaid === !!after.unpaid) return false;
+	const rest = (e: Expense) => JSON.stringify({ ...e, unpaid: undefined, paidOn: undefined, doc: undefined, paid: undefined });
+	return rest(before) === rest(after);
 }
 
 /** Държателите, които имат записани пари — тях не може да ги махнем. */

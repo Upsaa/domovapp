@@ -1,31 +1,33 @@
 /** Архив във файл (RG-19): един JSON с версия на формата и целия дневник. */
 import { FORMAT_VERSION, replay, type Entry } from '../core/ops.ts';
 import type { StoredBook } from './db.ts';
+import { extract, type People } from './people.ts';
 
 interface BackupFile {
 	format: 'domovapp';
 	version: number;
 	exportedAt: string;
-	book: { id: string; name: string; entries: Entry[] };
+	book: { id: string; name: string; entries: Entry[]; people?: People };
 }
 
-export function backupFileName(name: string, date = new Date()): string {
+export function backupFileName(name: string, date = new Date(), people = true): string {
 	const safe = name.replace(/[^\p{L}\p{N} _-]+/gu, '').trim().replace(/\s+/g, '-') || 'vhod';
 	const d = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-	return `domovapp-${safe}-${d}.json`;
+	return `domovapp-${safe}-${d}${people ? '' : '-bez-imena'}.json`;
 }
 
-export function downloadBackup(rec: StoredBook): void {
+/** withPeople = false: архив без имена и телефони — за споделяне или за помощ. */
+export function downloadBackup(rec: StoredBook, withPeople = true): void {
 	const data: BackupFile = {
 		format: 'domovapp',
 		version: FORMAT_VERSION,
 		exportedAt: new Date().toISOString(),
-		book: { id: rec.id, name: rec.name, entries: rec.entries }
+		book: { id: rec.id, name: rec.name, entries: rec.entries, people: withPeople ? rec.people : {} }
 	};
 	const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
 	const a = document.createElement('a');
 	a.href = URL.createObjectURL(blob);
-	a.download = backupFileName(rec.name);
+	a.download = backupFileName(rec.name, new Date(), withPeople);
 	a.click();
 	setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
@@ -34,6 +36,7 @@ export interface ParsedBackup {
 	id: string;
 	name: string;
 	entries: Entry[];
+	people: People;
 	exportedAt: string;
 	units: number;
 	payments: number;
@@ -54,7 +57,8 @@ export async function readBackup(file: File): Promise<ParsedBackup> {
 	return {
 		id: data.book.id,
 		name: data.book.name,
-		entries: data.book.entries,
+		// До формат 3 контактите са вътре в историята.
+		...(data.book.people ? { entries: data.book.entries, people: data.book.people } : extract(data.book.entries)),
 		exportedAt: data.exportedAt,
 		units: book.units.length,
 		payments: book.payments.length,

@@ -41,6 +41,13 @@
 		return book.entrances.length > 1 ? `${u.number} (вх. ${e?.name})` : u.number;
 	};
 	const year = $derived(Number(date.slice(0, 4)) || new Date().getFullYear());
+	/** Наесен вноската често е вече за следващата година (RG-42). */
+	let yearPick = $state<number | null>(null);
+	const annualYear = $derived.by(() => {
+		if (yearPick) return yearPick;
+		const u = unit(lines[0]?.unitId ?? '');
+		return u && Number(date.slice(5, 7)) >= 11 && annualStatus(book, u, year, todayIso()).state === 'paid' ? year + 1 : year;
+	});
 	const balOf = (id: string) => s.accounts.get(id)?.balance ?? 0;
 	const debtText = (id: string) => {
 		const a = s.accounts.get(id);
@@ -65,7 +72,7 @@
 	}
 	const annualText = (id: string) => {
 		const u = unit(id);
-		const an = u ? annualStatus(book, u, year, todayIso()) : null;
+		const an = u ? annualStatus(book, u, annualYear, todayIso()) : null;
 		return an && an.state !== 'none' ? `Годишна вноска ${an.year}: внесени ${formatEur(an.paid)} от ${formatEur(an.expected)}` : '';
 	};
 
@@ -90,16 +97,17 @@
 		const h = holders.length > 1 ? holder || holders[0].id : undefined;
 		const recs: Payment[] = [];
 		try {
-			for (const l of filled) recs.push({ id: newId('p'), unitId: l.unitId, date, amount: parseEur(l.amount), method, note: note.trim() || undefined, receipt: no, holder: h, forFund: (separate && l.forFund) || undefined });
+			for (const l of filled) recs.push({ id: newId('p'), unitId: l.unitId, date, amount: parseEur(l.amount), method, note: note.trim() || undefined, receipt: no, holder: h, forFund: (separate && l.forFund) || undefined, forYear: book.settings.annual && annualYear !== Number(date.slice(0, 4)) ? annualYear : undefined });
 		} catch (x) {
 			return (err = (x as Error).message);
 		}
 		const res = await store.run(
-			recs.map((r) => ({ op: { t: 'put', c: 'payments', r } as Op, text: `Плащане № ${no}: имот ${label(r.unitId)}, ${formatEur(r.amount)}${r.forFund ? ' за фонда' : ''}${h ? `, прибрал ${holderName(h)}` : ''}` }))
+			recs.map((r) => ({ op: { t: 'put', c: 'payments', r } as Op, text: `Плащане № ${no}: имот ${label(r.unitId)}, ${formatEur(r.amount)}${r.forFund ? ' за фонда' : ''}${r.forYear ? `, за ${r.forYear} г.` : ''}${h ? `, прибрал ${holderName(h)}` : ''}` }))
 		);
 		if (res) return (err = res);
 		shown = no;
 		lines = [blank()];
+		yearPick = null;
 		note = '';
 	}
 
@@ -183,9 +191,10 @@
 			<div class="fields">
 				<label class="field">Дата<input type="date" bind:value={date} max={todayIso()} required /></label>
 				<label class="field">Начин<select bind:value={method}><option value="cash">В брой</option><option value="bank">По банка</option></select></label>
+				{#if book.settings.annual}<label class="field">За коя година<select bind:value={() => annualYear, (v) => (yearPick = v)}>{#each [year - 1, year, year + 1] as y (y)}<option value={y}>{y}</option>{/each}</select></label>{/if}
 				{#if holders.length > 1}<label class="field">Прибрал парите<select bind:value={() => holder || holders[0].id, (v) => (holder = v)}>{#each holders as h (h.id)}<option value={h.id}>{h.name}</option>{/each}</select></label>{/if}
 			</div>
-			<label class="field">Бележка<input bind:value={note} placeholder="годишна вноска {year}" /></label>
+			<label class="field">Бележка<input bind:value={note} placeholder="годишна вноска {annualYear}" /></label>
 			{#if isClosed(book, monthOf(date))}<p class="notice warn">Месецът на тази дата е приключен. Изберете дата в отворен месец.</p>{/if}
 			{#if err}<p class="notice err">{err}</p>{/if}
 			<div><button class="btn primary">Запиши плащането</button></div>

@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { annualStatus, fundIsSeparate, type Account } from '../core/ledger.ts';
 	import { formatEur } from '../core/money.ts';
-	import { monthLabel } from '../core/months.ts';
+	import { monthLabel, monthOf } from '../core/months.ts';
+	import { unitAt } from '../core/timeline.ts';
 	import type { Book, Charge } from '../core/types.ts';
 	import { ANNUAL_TEXT, dateBg, STATUS_SIGN, STATUS_TEXT, todayIso } from './labels.ts';
 
@@ -13,7 +14,7 @@
 	}
 	let { book, account, charges, unitId }: Props = $props();
 
-	const unit = $derived(book.units.find((u) => u.id === unitId)!);
+	const unit = $derived(unitAt(book.units.find((u) => u.id === unitId)!, monthOf(new Date())));
 	const annual = $derived(annualStatus(book, unit, new Date().getFullYear(), todayIso()));
 	const catName = $derived(new Map(book.categories.map((c) => [c.id, c.name])));
 	const fmtW = (w: number) => (Number.isInteger(w) ? String(w) : w.toLocaleString('bg-BG', { maximumFractionDigits: 3 }));
@@ -76,7 +77,7 @@
 		<ul class="pays">
 			{#each payments as p (p.id)}
 				<li class={[p.reversed && 'off']}>
-					<span>№ {p.receipt}, {dateBg(p.date)}, {p.method === 'cash' ? 'в брой' : 'по банка'}{p.forFund ? ', за фонда' : ''}{#if p.reversed} (сторнирано){/if}</span>
+					<span>№ {p.receipt}, {dateBg(p.date)}, {p.method === 'cash' ? 'в брой' : 'по банка'}{p.forFund ? ', за фонда' : ''}{p.forYear ? `, за ${p.forYear} г.` : ''}{#if p.reversed} (сторнирано){/if}</span>
 					<span class="num">{formatEur(p.amount, { sign: true })}</span>
 				</li>
 			{/each}

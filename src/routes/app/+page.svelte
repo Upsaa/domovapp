@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { annualSummary, checks, wages, type Status } from '#lib/core/ledger.ts';
+	import { annualSummary, checks, hasFund, unpaidExpenses, wages, type Status } from '#lib/core/ledger.ts';
 	import { holdersOf } from '#lib/core/ops.ts';
+	import { monthOf } from '#lib/core/months.ts';
+	import { fundAt } from '#lib/core/timeline.ts';
 	import { dateBg, todayIso } from '#lib/ui/labels.ts';
 	import { formatEur } from '#lib/core/money.ts';
 	import { store } from '#lib/store/book.svelte.ts';
@@ -14,13 +16,14 @@
 	const s = $derived(store.sum!);
 	const issues = $derived(checks(book));
 	const year = new Date().getFullYear();
-	const wageMissing = $derived(book.settings.fund.method === 'legalMin' && !wages(book)[String(year)]);
+	const wageMissing = $derived(fundAt(book.settings, monthOf(new Date())).method === 'legalMin' && !wages(book)[String(year)]);
 	let filter = $state<'all' | Status>('all');
 	let selected = $state<string | null>(null);
 	let entrance = $state<string>('all');
 	const sel = $derived(selected && book.units.some((u) => u.id === selected) ? selected : null);
 	const holders = $derived(holdersOf(book.settings));
 	const annual = $derived(annualSummary(book, new Date().getFullYear(), todayIso()));
+	const unpaid = $derived(unpaidExpenses(book));
 	const formerOpen = $derived(s.former.filter((f) => f.balance !== 0));
 	const lateAnnual = $derived(new Set([...(annual?.byUnit ?? new Map()).entries()].filter(([, st]) => st.state === 'late').map(([id]) => id)));
 </script>
@@ -56,7 +59,8 @@
 				<p class="label">В касата</p>
 				<p class="big num">{formatEur(s.cash)}</p>
 				{#if holders.length > 1}<p class="hint">{#each holders as h, i (h.id)}{i ? ' · ' : ''}{h.name}: {formatEur(s.cashByHolder.get(h.id) ?? 0)}{/each}</p>{/if}
-				{#if book.settings.fund.method !== 'off'}<p class="hint">Във фонд „Ремонт“: {formatEur(s.fund.inHand)}{s.fund.missing ? ` · дължат се още ${formatEur(s.fund.missing)}` : ''}</p>{/if}
+				{#if hasFund(book)}<p class="hint">Във фонд „Ремонт“: {formatEur(s.fund.inHand)}{s.fund.missing ? ` · дължат се още ${formatEur(s.fund.missing)}` : ''}</p>{/if}
+				{#if unpaid.length}<p class="hint"><a href={resolve('/app/expenses')}>Чакат плащане {unpaid.length === 1 ? '1 сметка' : `${unpaid.length} сметки`}: {formatEur(unpaid.reduce((t, x) => t + x.amount, 0))}</a></p>{/if}
 				{#if s.cash < 0}<p class="hint">На минус е, защото платилите са {s.share.paidPct}% от имотите.</p>{/if}
 			</section>
 			<section class="card">
@@ -138,6 +142,9 @@
 	.cash .label,
 	.cash .hint {
 		color: #e2f3f3;
+	}
+	.cash a {
+		color: #fff;
 	}
 	.big {
 		margin: 0;

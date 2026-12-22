@@ -3,6 +3,7 @@ import type { Cents } from './money.ts';
 import { lastDayOf, monthOf, monthRange } from './months.ts';
 import { holderOrFirst, holdersOf } from './ops.ts';
 import type { Book, Category, Charge, Expense, Method, Month, OwnerChange, Scope, Unit } from './types.ts';
+import { categoryAt, fundAt, unitAt } from './timeline.ts';
 import { MIN_WAGE } from './wage.ts';
 
 /** Тегло на имот по правило (RG-04). 0 значи, че не участва. */
@@ -27,9 +28,10 @@ function inScope(book: Book, unit: Unit, scope: Scope): boolean {
 	return entrance?.buildingId === scope.id;
 }
 
-/** Имотите, които участват в разхода (RG-03, RG-06). */
-export function eligibleUnits(book: Book, expense: Expense, category: Category): Unit[] {
-	return book.units.filter(
+/** Имотите, които участват в разхода (RG-03, RG-06), както са били в месеца му (RG-39). */
+export function eligibleUnits(book: Book, expense: Expense, current: Category): Unit[] {
+	const category = categoryAt(current, expense.month);
+	return book.units.map((u) => unitAt(u, expense.month)).filter(
 		(u) =>
 			u.participates &&
 			!u.exempt &&
@@ -70,16 +72,16 @@ export function wages(book: Book): Record<string, Cents> {
 /** Законовият минимум за фонда на имот на месец: 1% от МРЗ, закръглен нагоре („не по-малко от“). */
 export const legalMinimum = (wage: Cents): Cents => Math.ceil(wage / 100);
 
-/** Имотите, които плащат фонд „Ремонт“. */
-export function fundUnits(book: Book): Unit[] {
-	const kinds = book.settings.fund.onlyKinds;
-	return book.units.filter((u) => u.participates && !u.exempt && (!kinds?.length || kinds.includes(u.kind)));
+/** Имотите, които плащат фонд „Ремонт“ за месеца. */
+export function fundUnits(book: Book, month: Month): Unit[] {
+	const kinds = fundAt(book.settings, month).onlyKinds;
+	return book.units.map((u) => unitAt(u, month)).filter((u) => u.participates && !u.exempt && (!kinds?.length || kinds.includes(u.kind)));
 }
 
 /** Вноските за фонд „Ремонт“ за месец (RG-07). */
 export function fundCharges(book: Book, month: Month): Charge[] {
-	const { method, amount } = book.settings.fund;
-	const units = fundUnits(book);
+	const { method, amount } = fundAt(book.settings, month);
+	const units = fundUnits(book, month);
 	const base = { month, source: 'fund' as const };
 	if (method === 'fixed' && amount > 0) {
 		return units.map((u) => ({ ...base, unitId: u.id, amount, weight: 1, totalWeight: units.length, base: amount * units.length }));
@@ -102,8 +104,10 @@ export function chargesForMonth(book: Book, month: Month, withFund = true): Char
 	const categories = new Map(book.categories.map((c) => [c.id, c]));
 	const out: Charge[] = [];
 	for (const e of book.expenses.filter((x) => x.month === month)) {
-		const cat = categories.get(e.categoryId);
-		if (!cat || cat.method === 'none') continue;
+		const current = categories.get(e.categoryId);
+		if (!current) continue;
+		const cat = categoryAt(current, month);
+		if (cat.method === 'none') continue;
 		out.push(
 			...spread(e.amount, eligibleUnits(book, e, cat), (u) => weightOf(u, cat.method), {
 				month,
@@ -167,7 +171,9 @@ export interface OwnerAccount {
 	owes: Cents;
 }
 
-export const fundIsSeparate = (book: Book) => book.settings.fund.method !== 'off' && book.settings.fund.collect === 'separate';
+/** Има ли или е имало фонд „Ремонт“. */
+export const hasFund = (book: Book) => book.settings.fund.method !== 'off' || !!book.settings.fund.past?.some((p) => p.was.method !== 'off');
+export const fundIsSeparate = (book: Book) => hasFund(book) && book.settings.fund.collect === 'separate';
 
 export function ownerAccounts(book: Book, byUnit: Map<string, Account>): OwnerAccount[] {
 	const groups = new Map<string, OwnerAccount>();
@@ -189,7 +195,7 @@ export function ownerAccounts(book: Book, byUnit: Map<string, Account>): OwnerAc
 	return [...groups.values()];
 }
 
-export function accounts(book: Book, charges: Charge[] = chargesNow(book)): Map<string, Account> {
+export function accounts(book: Book, charges: Charge[] = chargesNow(book), today: Date = new Date()): Map<string, Account> {
 	const out = new Map<string, Account>();
 	for (const u of book.units) {
 		out.set(u.id, { unitId: u.id, opening: u.opening, charged: 0, fund: 0, paid: 0, paidExpenses: 0, moved: 0, balance: 0, fundPaid: 0, fundBalance: 0, status: 'paid' });
@@ -225,7 +231,8 @@ export function accounts(book: Book, charges: Charge[] = chargesNow(book)): Map<
 		a.balance = a.opening + a.paid + a.paidExpenses - a.charged - a.fund + a.moved;
 		a.fundBalance = separate ? a.fundBalance + a.fundPaid - a.fund : 0;
 	}
-	const units = new Map(book.units.map((u) => [u.id, u]));
+	const now = monthOf(today);
+	const units = new Map(book.units.map((u) => [u.id, unitAt(u, now)]));
 	for (const g of ownerAccounts(book, out)) {
 		for (const id of g.unitIds) {
 			const a = out.get(id)!;
@@ -247,7 +254,7 @@ export function cashByHolder(book: Book): Map<string, Cents> {
 	};
 	add(st.openingHolder, st.openingCash);
 	for (const p of book.payments) if (!p.reversed) add(p.holder, p.amount);
-	for (const e of book.expenses) if (e.paid.from !== 'unit') add(e.paid.holder, -e.amount);
+	for (const e of book.expenses) if (e.paid.from !== 'unit' && !e.unpaid) add(e.paid.holder, -e.amount);
 	for (const t of book.transfers) {
 		add(t.from, -t.amount);
 		add(t.to, t.amount);
@@ -297,9 +304,11 @@ export interface AnnualStatus {
  * и не прави имота червен. Следи се дали през годината имотът е внесъл поне толкова.
  * „Не се знае“ се брои като обитаван.
  */
-export function annualStatus(book: Book, unit: Unit, year: number, today: string): AnnualStatus {
+export function annualStatus(book: Book, current: Unit, year: number, today: string): AnnualStatus {
 	const a = book.settings.annual;
 	const due = lastDay(year, a?.dueMonth ?? 6);
+	// Както е имотът сега, а за минала година — както е бил на срока.
+	const unit = unitAt(current, monthOf(today < due ? today : due));
 	const none: AnnualStatus = { year, expected: 0, paid: 0, due, state: 'none' };
 	if (!a || !unit.participates || unit.exempt || (a.onlyKinds?.length && !a.onlyKinds.includes(unit.kind))) return none;
 	if (book.settings.startMonth > due.slice(0, 7)) return none;
@@ -309,7 +318,7 @@ export function annualStatus(book: Book, unit: Unit, year: number, today: string
 	let paid = 0;
 	// Отделно събираният фонд не е част от годишната вноска (RG-35).
 	const separate = fundIsSeparate(book);
-	for (const p of book.payments) if (p.unitId === unit.id && !p.reversed && p.date.startsWith(y) && !(separate && p.forFund)) paid += p.amount;
+	for (const p of book.payments) if (p.unitId === unit.id && !p.reversed && (p.forYear ?? Number(p.date.slice(0, 4))) === year && !(separate && p.forFund)) paid += p.amount;
 	for (const e of book.expenses) if (e.paid.from === 'unit' && e.paid.unitId === unit.id && e.month.startsWith(y)) paid += e.amount;
 	const state: AnnualState = paid >= expected ? 'paid' : today > due ? 'late' : 'pending';
 	return { year, expected, paid, due, state };
@@ -349,10 +358,10 @@ export interface PaidShare {
 	paidPct: number;
 }
 
-export function paidShare(book: Book, byUnit: Map<string, Account>): PaidShare {
+export function paidShare(book: Book, byUnit: Map<string, Account>, today: Date = new Date()): PaidShare {
 	let paid = 0;
 	let owes = 0;
-	for (const u of book.units) {
+	for (const u of book.units.map((x) => unitAt(x, monthOf(today)))) {
 		if (!u.participates || u.exempt) continue;
 		if (byUnit.get(u.id)?.status === 'owes') owes++;
 		else paid++;
@@ -383,7 +392,7 @@ export interface FundState {
 export function fundState(book: Book, byUnit: Map<string, Account> = accounts(book)): FundState {
 	const separate = fundIsSeparate(book);
 	const opening = book.settings.fund.opening ?? 0;
-	const spent = book.expenses.reduce((s, e) => s + (e.paid.from === 'fund' ? e.amount : 0), 0);
+	const spent = book.expenses.reduce((s, e) => s + (e.paid.from === 'fund' && !e.unpaid ? e.amount : 0), 0);
 	let charged = 0;
 	let collected = 0;
 	let missing = 0;
@@ -445,6 +454,9 @@ export function splitForOwner(book: Book, byUnit: Map<string, Account>, unitId: 
 	return [...lines.values()];
 }
 
+/** Сметки, които още не са платени (RG-40). */
+export const unpaidExpenses = (book: Book): Expense[] => book.expenses.filter((e) => e.unpaid);
+
 export function expensesByMonth(book: Book): Map<Month, Cents> {
 	const out = new Map<Month, Cents>();
 	for (const e of [...book.expenses].sort((a, b) => a.month.localeCompare(b.month))) {
@@ -460,16 +472,18 @@ export interface Issue {
 }
 
 /** Проверки за целостта: сборът на дяловете = разхода; разходи без участници. */
-export function checks(book: Book, month?: Month): Issue[] {
+export function checks(book: Book, month?: Month, today: Date = new Date()): Issue[] {
 	const issues: Issue[] = [];
 	const cats = new Map(book.categories.map((c) => [c.id, c]));
 	const names = (us: Unit[]) => (us.length > 8 ? `${us.slice(0, 8).map((u) => u.number).join(', ')} и още ${us.length - 8}` : us.map((u) => u.number).join(', '));
-	if (book.settings.fund.method === 'idealParts') {
-		const none = fundUnits(book).filter((u) => !u.idealPart);
+	const now = month ?? monthOf(today);
+	if (fundAt(book.settings, now).method === 'idealParts') {
+		const none = fundUnits(book, now).filter((u) => !u.idealPart);
 		if (none.length) issues.push({ text: `Фонд „Ремонт“ се дели по идеални части, а имоти ${names(none)} нямат въведени. Техният дял се плаща от другите.`, missingParts: true });
 	}
 	for (const e of book.expenses.filter((x) => !month || x.month === month)) {
-		const cat = cats.get(e.categoryId);
+		const current = cats.get(e.categoryId);
+		const cat = current && categoryAt(current, e.month);
 		if (!cat) {
 			issues.push({ text: `Разход без категория (${e.month}).` });
 			continue;

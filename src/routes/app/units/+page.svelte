@@ -1,23 +1,37 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { formatEur, parseEur } from '#lib/core/money.ts';
+	import { addMonths, monthLabel, monthOf } from '#lib/core/months.ts';
 	import { newId } from '#lib/core/ops.ts';
 	import { newUnit } from '#lib/core/setup.ts';
+	import { changeUnit, defaultFrom, diff, exemptUntil, firstOpenMonth, UNIT_STATE, unitAt } from '#lib/core/timeline.ts';
 	import type { Occupancy, Unit, UnitKind } from '#lib/core/types.ts';
 	import { store } from '#lib/store/book.svelte.ts';
-	import { KIND, OCCUPANCY, STATUS_SIGN } from '#lib/ui/labels.ts';
+	import { KIND, OCCUPANCY, stateChanges, STATUS_SIGN, unitHistory } from '#lib/ui/labels.ts';
 
 	const book = $derived(store.book!);
 	const s = $derived(store.sum!);
 	let q = $state('');
 	let entranceFilter = $state('all');
 	let editing = $state<Unit | null>(null);
+	/** Освободен до края на този месец (по желание). */
+	let exemptTo = $state('');
+	let was: Unit | null = null;
+	let wasTo = '';
+	// svelte-ignore state_referenced_locally
+	let from = $state(defaultFrom(store.book!, monthOf(new Date())));
+	const start = $derived(book.settings.startMonth);
+	const first = $derived(firstOpenMonth(book));
+	const since = $derived(from === start ? '' : `, от ${monthLabel(from)}`);
+	$effect.pre(() => {
+		if (!from || from < first) from = first;
+	});
 	let msg = $state('');
 	let err = $state('');
 
 	const entranceName = $derived(new Map(book.entrances.map((e) => [e.id, `${book.buildings.find((b) => b.id === e.buildingId)?.name ?? ''} ${e.name}`.trim()])));
 	const rows = $derived(
-		book.units.filter(
+		book.units.map((u) => unitAt(u, from)).filter(
 			(u) => (entranceFilter === 'all' || u.entranceId === entranceFilter) && (!q || u.number.toLowerCase().includes(q.toLowerCase()) || u.contact?.name?.toLowerCase().includes(q.toLowerCase()))
 		)
 	);
@@ -56,23 +70,49 @@
 		}
 		if (u[field] === value) return;
 		const shown = field === 'opening' ? formatEur(value ?? 0, { sign: true }) : String(value ?? '—');
-		save({ ...u, [field]: value }, `Имот ${u.number}: ${label} → ${shown}`);
+		const full = book.units.find((x) => x.id === u.id)!;
+		if (field === 'idealPart' || field === 'opening') return save({ ...$state.snapshot(full), [field]: value } as Unit, `Имот ${u.number}: ${label} → ${shown}`);
+		save(changeUnit($state.snapshot(full) as Unit, { [field]: value }, from, start), `Имот ${u.number}: ${label} → ${shown}${since}`);
 	}
 
 	function addUnit() {
 		const entranceId = entranceFilter !== 'all' ? entranceFilter : book.entrances[0].id;
 		const n = newUnit(entranceId, '', 0, 'shop');
 		n.id = newId('u');
+		was = null;
+		exemptTo = '';
 		editing = n;
 	}
+	function edit(u: Unit) {
+		was = $state.snapshot(u) as Unit;
+		exemptTo = wasTo = exemptUntil(book.units.find((x) => x.id === u.id)!, from) ?? '';
+		editing = $state.snapshot(u) as Unit;
+	}
+	const known = $derived(editing ? book.units.find((u) => u.id === editing!.id) : undefined);
+	const history = $derived(known ? unitHistory(known, book.categories) : []);
 
 	async function submitEdit(e: SubmitEvent) {
 		e.preventDefault();
 		if (!editing) return;
 		if (!editing.number.trim()) return (err = 'Въведете номер на имота.');
 		if (editing.exempt && !editing.exempt.reason.trim()) return (err = 'Въведете причина за освобождаването.');
-		const isNew = !book.units.some((u) => u.id === editing!.id);
-		await save(editing, isNew ? `Добавен имот ${editing.number}` : `Имот ${editing.number}: промени`);
+		if (editing.exempt && exemptTo && exemptTo < from) return (err = 'Краят на освобождаването е преди месеца, от който важи промяната.');
+		const next = $state.snapshot(editing) as Unit;
+		if (!next.excludedFrom?.length) delete next.excludedFrom;
+		// Нов имот по средата: преди това го е нямало, затова не е участвал.
+		const old: Unit = was ?? { ...next, participates: false };
+		const patch = diff(old, next, UNIT_STATE);
+		if (!was) patch.participates = next.participates;
+		const moved = next.exempt && exemptTo !== wasTo;
+		if (moved) patch.exempt = next.exempt;
+		// Останалите полета са новите; тези, които важат „от месец“, минават през changeUnit.
+		const base: Unit = { ...next, ...Object.fromEntries(UNIT_STATE.map((k) => [k, (known ?? old)[k]])), past: $state.snapshot(known?.past) as Unit['past'] };
+		let r = changeUnit(base, patch, from, start);
+		if (next.exempt && exemptTo && (moved || patch.exempt)) r = changeUnit(r, { exempt: undefined }, addMonths(exemptTo, 1), start);
+		const what = was ? stateChanges(was, next, book.categories) : [];
+		if (moved && was && !what.some((x) => x.startsWith('освободен'))) what.push('освобождаване');
+		const until = next.exempt && exemptTo && what.length ? ` до ${monthLabel(exemptTo)}` : '';
+		await save(r, `${was ? `Имот ${next.number}: ${what.join('; ') || 'промени'}${until}` : `Добавен имот ${next.number}`}${what.length || !was ? since : ''}`);
 		if (!err) editing = null;
 	}
 
@@ -103,6 +143,10 @@
 		</div>
 	</div>
 
+	<div class="card from">
+		<label class="field">Промените важат от<input class="inp" type="month" bind:value={from} min={first} /></label>
+		<p class="muted small">Живущи, деца, животни, статус и освобождаване се променят от избрания месец. По-старите месеци остават както са били.{from === start ? ' Сега е началото: важи за всичко.' : ''}</p>
+	</div>
 	<p class="muted small">Числата се запазват веднага щом напуснете полето. Номерът отваря сметката на имота; там се свързват гараж и апартамент на един собственик. „Пренесено“: плюс, ако имотът е платил напред; минус, ако дължи от преди началото.{locked ? ' Заключено е, защото има приключен месец.' : ''}</p>
 	{#each idealSums as b (b.name)}
 		{#if b.sum > 0 && Math.abs(b.sum - 100) > 0.05}<p class="notice warn">{b.name}: сборът на идеалните части е {b.sum.toLocaleString('bg-BG')} %, а трябва да е 100 %.</p>{/if}
@@ -111,7 +155,7 @@
 
 	{#if editing}
 		<form class="card stack" onsubmit={submitEdit}>
-			<h2>{book.units.some((u) => u.id === editing!.id) ? `Имот ${editing.number}` : 'Нов имот'}</h2>
+			<h2>{known ? `Имот ${editing.number}` : 'Нов имот'}{#if since}<span class="muted since">{since}</span>{/if}</h2>
 			<div class="fields">
 				<label class="field">Номер<input bind:value={editing.number} required /></label>
 				<label class="field">Вход<select bind:value={editing.entranceId}>{#each book.entrances as e (e.id)}<option value={e.id}>{entranceName.get(e.id)}</option>{/each}</select></label>
@@ -129,7 +173,12 @@
 				<input type="checkbox" checked={!!editing.exempt} onchange={(e) => (editing!.exempt = (e.currentTarget as HTMLInputElement).checked ? { reason: '' } : undefined)} />
 				Освободен от всички вноски
 			</label>
-			{#if editing.exempt}<label class="field">Причина и основание<input bind:value={editing.exempt.reason} placeholder="Домоуправител — решение на ОС от …" /></label>{/if}
+			{#if editing.exempt}
+				<div class="fields">
+					<label class="field">Причина и основание<input bind:value={editing.exempt.reason} placeholder="Домоуправител — решение на ОС от …" /></label>
+					<label class="field">До края на (по желание)<input type="month" bind:value={exemptTo} min={from} /></label>
+				</div>
+			{/if}
 			<fieldset class="stack">
 				<legend class="muted small">Не участва в категориите</legend>
 				<div class="row">
@@ -150,16 +199,23 @@
 				</div>
 			</fieldset>
 			<details>
-				<summary class="muted small">Контакт (по желание, пази се само на това устройство)</summary>
+				<summary class="muted small">Контакт (по желание)</summary>
+				<p class="muted small">Пази се само на това устройство и извън историята. Изтриете ли го тук, изчезва наистина.</p>
 				<div class="fields mt">
 					<label class="field">Име<input value={editing.contact?.name ?? ''} oninput={(e) => (editing!.contact = { ...editing!.contact, name: (e.currentTarget as HTMLInputElement).value })} /></label>
 					<label class="field">Телефон<input value={editing.contact?.phone ?? ''} oninput={(e) => (editing!.contact = { ...editing!.contact, phone: (e.currentTarget as HTMLInputElement).value })} /></label>
 					<label class="field">Имейл<input type="email" value={editing.contact?.email ?? ''} oninput={(e) => (editing!.contact = { ...editing!.contact, email: (e.currentTarget as HTMLInputElement).value })} /></label>
 				</div>
 			</details>
+			{#if history.length}
+				<details>
+					<summary class="muted small">Промени по месеци ({history.length})</summary>
+					<ul class="small">{#each history as h (h.month)}<li>От {monthLabel(h.month)}: {h.text}</li>{/each}</ul>
+				</details>
+			{/if}
 			<div class="spread">
 				<div class="row"><button class="btn primary">Запази</button><button type="button" class="btn" onclick={() => (editing = null)}>Отказ</button></div>
-				{#if book.units.some((u) => u.id === editing!.id)}<button type="button" class="btn danger" onclick={remove}>Изтрий имота</button>{/if}
+				{#if known}<button type="button" class="btn danger" onclick={remove}>Изтрий имота</button>{/if}
 			</div>
 		</form>
 	{/if}
@@ -182,7 +238,7 @@
 						<td><input class="inp m" inputmode="decimal" value={u.idealPart?.toLocaleString('bg-BG') ?? ''} onchange={(e) => setField(u, 'idealPart', e.currentTarget.value)} aria-label="Идеални части {u.number}" /></td>
 						<td><input class="inp m" inputmode="decimal" value={u.opening ? (u.opening / 100).toLocaleString('bg-BG', { minimumFractionDigits: 2 }) : ''} disabled={locked} onchange={(e) => setField(u, 'opening', e.currentTarget.value)} aria-label="Пренесено {u.number}" /></td>
 						<td class={['r', 'num', s.accounts.get(u.id)?.status === 'owes' ? 'due' : 'ok']}>{STATUS_SIGN[s.accounts.get(u.id)?.status ?? 'paid']} {formatEur(s.accounts.get(u.id)?.balance ?? 0)}</td>
-						<td><button class="btn small" onclick={() => (editing = $state.snapshot(u) as Unit)}>Още</button></td>
+						<td><button class="btn small" onclick={() => edit(u)}>Още</button></td>
 					</tr>
 				{/each}
 			</tbody>
@@ -191,6 +247,20 @@
 </div>
 
 <style>
+	.from {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px 18px;
+		align-items: end;
+		padding: 12px 16px;
+	}
+	.from p {
+		flex: 1 1 260px;
+		margin: 0;
+	}
+	.since {
+		font-weight: 400;
+	}
 	.no {
 		font-weight: 700;
 		color: var(--primary);
